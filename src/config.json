@@ -19,7 +19,7 @@
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "//": "Constrained at 15 ns (66.7 MHz) for margin; the chip runs at 48 MHz (USB) and 40 MHz (10BASE-T).",
   "//": "See docs/timing.md for the 66 MHz feasibility check. Back to 20 if the full design stops closing.",
-  "CLOCK_PERIOD": 17,
+  "CLOCK_PERIOD": 18,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,

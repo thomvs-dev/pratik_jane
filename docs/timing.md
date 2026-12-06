@@ -50,6 +50,8 @@ align, WB->RD bypass, RD next-PC and the fetch address mux into `u_imem`'s addre
 So the real limits are about 95 MHz typical and about 60 MHz worst case. 66 MHz is fine on a
 room-temperature demo board but does not sign off at the slow corner.
 
-`CLOCK_PERIOD` is now 17 ns (58.8 MHz), so the flow signs off at every corner. 66 MHz at all corners
+At 17 ns the slow corner still missed by 0.36 ns (7 paths, typ +6.26 ns), because the
+resizer works less hard on a looser target. `CLOCK_PERIOD` is now 18 ns (55.6 MHz), so the
+flow signs off at every corner. 66 MHz at all corners
 needs this path cut, for example by not letting a just-loaded value feed RD's next-PC/fetch
 address in the same cycle. That costs a cycle on load-then-branch and would be done in R4.
