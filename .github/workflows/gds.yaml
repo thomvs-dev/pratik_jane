@@ -46,6 +46,12 @@ jobs:
       - name: GL test
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
 
+      - name: Netlist for offline debugging (gzip + base64 in the log)
+        if: failure()
+        run: |
+          f=$(ls test/gate_level_netlist.v 2>/dev/null || true)
+          [ -n "$f" ] && { echo "NETLIST_B64_BEGIN"; gzip -9c "$f" | base64 -w 0; echo; echo "NETLIST_B64_END"; } || true
+
   viewer:
     needs: gds
     runs-on: ubuntu-24.04
