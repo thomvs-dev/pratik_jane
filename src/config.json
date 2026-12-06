@@ -50,6 +50,7 @@
   "//": "towards the logic. x = 3.36 puts the macro's power columns right under the PDN stripes (defined by FP_PDN_* below).",
   "//": "Both macros sit along the bottom edge, flipped (FS) so their pins face the logic, side by side.",
   "//": "x = 3.36 + n x 11.24 um (n = 0 and 40) puts their power columns under the PDN stripes.",
+  "//": "MACROS lef: PDK abstract with its Metal4 OBS strip notched over the split VDD!/VDDARRAY! columns (no metal there in the GDS); made by tools/sram_lef_notch.py, see docs/log.md.",
   "MACROS": {
     "RM_IHPSG13_1P_512x32_c2_bm_bist": {
       "instances": {
@@ -57,7 +58,6 @@
         "u_dmem.g_macro.u_mem": { "location": [452.96, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
-      "//": "LEF: PDK abstract with its Metal4 OBS strip notched over the split VDD!/VDDARRAY! columns (no metal there in the GDS); made by tools/sram_lef_notch.py, see docs/log.md.",
       "lef": ["dir::macros/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
       "lib": {
         "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_512x32_c2_bm_bist_typ_1p20V_25C.lib"],
