@@ -405,7 +405,10 @@ module pe_core #(
     // CSR read (EX). Thread writes: TSTAT W1C only. Scheduler CSRs are host-only (v3 2.3).
     // ------------------------------------------------------------------
     // TSHARE for the EX thread (or the host's thread): owned entries, LEN, min and max gap
-    wire [1:0] ts_thread = (ex_valid && op_ex == OP_CSR) ? ex_thread : h_thread;
+    wire       csr_ex = ex_valid && op_ex == OP_CSR;
+    wire [7:0] csr_a  = csr_ex ? ex_insn[7:0] : h_addr[7:0];
+    wire [1:0] csr_t  = csr_ex ? ex_thread : h_thread;
+    wire [1:0] ts_thread = csr_t;
     reg [3:0] ts_cnt, ts_min, ts_max, ts_gap;
     reg [3:0] k, p;
     reg       found;
@@ -449,27 +452,26 @@ module pe_core #(
     assign sched_stat = {cnt_t[3], cnt_t[2], cnt_t[1], cnt_t[0], cur_idx, tv_idx,
                          sched_err_run ? SERR_RUNNING : tv_err};
 
-    function [15:0] csr_read(input [7:0] a, input [1:0] t);
-        begin
-            case (a)
-                CSR_TID:        csr_read = {14'd0, t};
-                CSR_TSTAT:      csr_read = {15'd0, illegal[t]};
-                CSR_TSHARE:     csr_read = tshare;
-                CSR_TIME_LO:    csr_read = time_r[15:0];
-                CSR_TIME_HI:    csr_read = time_r[31:16];
-                CSR_EVFLAGS:    csr_read = {8'd0, evf};
-                CSR_MBSTAT:     csr_read = {12'd0, mfull};
-                CSR_SCHED_CTRL: csr_read = {12'd0, borrow_en, len_m1};
-                CSR_SCHED_TAB0: csr_read = {2'd0, tab[11:6],  2'd0, tab[5:0]};
-                CSR_SCHED_TAB1: csr_read = {2'd0, tab[23:18], 2'd0, tab[17:12]};
-                CSR_SCHED_TAB2: csr_read = {2'd0, tab[35:30], 2'd0, tab[29:24]};
-                CSR_SCHED_TAB3: csr_read = {2'd0, tab[47:42], 2'd0, tab[41:36]};
-                CSR_SCHED_STAT: csr_read = sched_stat;
-                default:        csr_read = 16'd0;
-            endcase
-        end
-    endfunction
-    always @(*) csr_rd = csr_read(ex_insn[7:0], ex_thread);
+    // One CSR read mux shared by EX (priority) and the host. Written as a plain always @(*)
+    // rather than a function so every source is in the simulator's sensitivity list.
+    always @(*) begin
+        case (csr_a)
+            CSR_TID:        csr_rd = {14'd0, csr_t};
+            CSR_TSTAT:      csr_rd = {15'd0, illegal[csr_t]};
+            CSR_TSHARE:     csr_rd = tshare;
+            CSR_TIME_LO:    csr_rd = time_r[15:0];
+            CSR_TIME_HI:    csr_rd = time_r[31:16];
+            CSR_EVFLAGS:    csr_rd = {8'd0, evf};
+            CSR_MBSTAT:     csr_rd = {12'd0, mfull};
+            CSR_SCHED_CTRL: csr_rd = {12'd0, borrow_en, len_m1};
+            CSR_SCHED_TAB0: csr_rd = {2'd0, tab[11:6],  2'd0, tab[5:0]};
+            CSR_SCHED_TAB1: csr_rd = {2'd0, tab[23:18], 2'd0, tab[17:12]};
+            CSR_SCHED_TAB2: csr_rd = {2'd0, tab[35:30], 2'd0, tab[29:24]};
+            CSR_SCHED_TAB3: csr_rd = {2'd0, tab[47:42], 2'd0, tab[41:36]};
+            CSR_SCHED_STAT: csr_rd = sched_stat;
+            default:        csr_rd = 16'd0;
+        endcase
+    end
 
     // ------------------------------------------------------------------
     // Host / debug bus
@@ -621,7 +623,7 @@ module pe_core #(
                     D_IMEM_WR, D_DMEM_WR: if (h_imem_go || h_dmem_go) begin h_ack <= 1'b1; h_wait <= 9'd0; end
                     D_IMEM_RD: if (h_imem_go) begin h_rdpend_i <= 1'b1; h_rdhalf <= h_addr[0]; h_wait <= 9'd0; end
                     D_DMEM_RD: if (h_dmem_go) begin h_rdpend_d <= 1'b1; h_rdhalf <= h_addr[0]; h_wait <= 9'd0; end
-                    D_CSR_RD: begin h_rdata <= csr_read(h_addr[7:0], h_thread); h_ack <= 1'b1; end
+                    D_CSR_RD: if (!csr_ex) begin h_rdata <= csr_rd; h_ack <= 1'b1; end
                     D_CSR_WR: begin
                         h_ack <= 1'b1;
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin

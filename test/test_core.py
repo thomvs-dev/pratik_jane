@@ -27,6 +27,7 @@ D_CSR_WR, D_CSR_RD, D_RUN, D_HALT, D_STEP = 5, 6, 7, 8, 9
 D_REG_RD, D_REG_WR, D_STATUS, D_MBOX_WR, D_MBOX_RD = 10, 11, 12, 13, 14
 
 SEEDS = int(os.environ.get("LOCKSTEP_SEEDS", "12"))
+SEED_OFFSET = int(os.environ.get("LOCKSTEP_SEED_OFFSET", "0"))   # rerun one failing seed
 CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
@@ -155,6 +156,10 @@ def compare(model, st, rtl_trace, log):
             ctx = "\n".join(f"  model {mt[j]}  rtl {rtl_trace[j]}" for j in range(max(0, i - 4), min(n, i + 3)))
             raise AssertionError(f"trace mismatch at record {i}:\n{ctx}")
     assert len(mt) == len(rtl_trace), f"trace length model {len(mt)} rtl {len(rtl_trace)}"
+    if os.environ.get("LOCKSTEP_DUMP"):
+        with open(os.environ["LOCKSTEP_DUMP"], "w") as f:
+            for r in model.trace:
+                f.write(f"{r.cycle} T{r.thread} pc={r.pc} insn={r.insn:04x} blk={int(r.blocked)} slot={r.slot} b={int(r.borrowed)}\n")
     for t in range(4):
         assert st["regs"][t] == model.regs[t], f"T{t} regs rtl {st['regs'][t]} model {model.regs[t]}"
         assert st["pc"][t] == model.pc[t], f"T{t} pc rtl {st['pc'][t]} model {model.pc[t]}"
@@ -211,7 +216,9 @@ async def lockstep_case(bench, rng, use_table, log):
         await bench.op(D_REG_WR, thread=t, addr=8, wdata=pcs[t])
         model.pc[t] = pcs[t]
     if use_table:
-        await bench.load_table(*random_table(rng))
+        tbl = random_table(rng)
+        log.info("table %s", tbl)
+        await bench.load_table(*tbl)
     mask = rng.choice([0xF, 0x7, 0x5, 0x3, 0x1, 0xE, 0xD, 0xB, 0x9, 0x6])
     await bench.run(mask)
     await bench.wait(CYCLES)
@@ -235,7 +242,7 @@ async def test_lockstep_identity(dut):
     for seed in range(SEEDS // 2):
         b = Bench(dut)
         await b.start(clock=seed == 0)
-        await lockstep_case(b, random.Random(1000 + seed), False, dut._log)
+        await lockstep_case(b, random.Random(1000 + SEED_OFFSET + seed), False, dut._log)
 
 
 @cocotb.test()
@@ -244,7 +251,7 @@ async def test_lockstep_tables(dut):
     for seed in range(SEEDS):
         b = Bench(dut)
         await b.start(clock=seed == 0)
-        await lockstep_case(b, random.Random(2000 + seed), True, dut._log)
+        await lockstep_case(b, random.Random(2000 + SEED_OFFSET + seed), True, dut._log)
 
 
 # ---------------------------------------------------------------- directed tests

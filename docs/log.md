@@ -16,3 +16,6 @@
 - 66 MHz study: see `docs/timing.md`. Constraint set to 15 ns.
 - Found while bringing up the tests: an Icarus-only combinational feedback between the EX block and
   the shifter (it hung the simulator). Fixed by deriving shifter controls with continuous assigns.
+- CI lockstep (seed 2023, LEN-2 table) caught a sim-only bug: CSR reads went through a Verilog
+  function, and Icarus does not put module signals read inside a function in the `@(*)` list, so
+  TSHARE read stale. Replaced with a plain CSR mux shared by EX and the host (EX has priority).
