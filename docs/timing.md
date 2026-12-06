@@ -34,3 +34,22 @@ about 28% of the 8x4 die. The ports, CRC, LCU, LA and match unit are not in yet.
   only. Tiny Tapeout has confirmed that 60 MHz is acceptable and measured the demo board clock at
   60 MHz (Jane Street FAQ); above that, pads and the board are unverified.
 - Pads are unchanged by this: protocol pin rates stay at 12 Mb/s or less.
+
+## Post-route result (LibreLane harden, 2026-12-06)
+
+First full harden at 15 ns (commit 0e343bb, post-PnR STA):
+
+| Corner | Setup WNS @ 15 ns | Violating paths | Hold WNS |
+|---|---|---|---|
+| typ 1.20 V 25 C | **+4.55 ns** | 0 | +0.29 |
+| slow 1.08 V 125 C | **-1.65 ns** (TNS -27.1) | 28 | +0.62 |
+| fast 1.32 V -40 C | +8.09 ns | 0 | +0.11 |
+
+Worst slow path: `u_dmem` A_CLK to A_DOUT is 6.85 ns on its own (slow lib), then load
+align, WB->RD bypass, RD next-PC and the fetch address mux into `u_imem`'s address pins.
+So the real limits are about 95 MHz typical and about 60 MHz worst case. 66 MHz is fine on a
+room-temperature demo board but does not sign off at the slow corner.
+
+`CLOCK_PERIOD` is now 17 ns (58.8 MHz), so the flow signs off at every corner. 66 MHz at all corners
+needs this path cut, for example by not letting a just-loaded value feed RD's next-PC/fetch
+address in the same cycle. That costs a cycle on load-then-branch and would be done in R4.
