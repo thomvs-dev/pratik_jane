@@ -91,6 +91,19 @@ module RM_IHPSG13_1P_512x32_c2_bm_bist (
     wire [31:0] A_DOUT_RAW;
     assign #0.05 A_DOUT = A_DOUT_RAW;
 
+    // pratik_jane change: power-up contents. Silicon SRAM starts with arbitrary 0/1 values,
+    // never X. With X, gate-level simulation spreads it through pipeline registers that the
+    // RTL masks with valid bits (rd_insn of an idle stage reaches the fetch address cone),
+    // which is pessimism that real hardware does not have. Seeded random values match the
+    // FPGA plan (random RAMB18 init) and keep runs repeatable. Override with +sram_seed=N.
+    integer sram_i, sram_seed;
+    initial begin
+        if (!$value$plusargs("sram_seed=%d", sram_seed)) sram_seed = 1;
+        for (sram_i = 0; sram_i < 512; sram_i = sram_i + 1)
+            i_SRAM_1P_behavioral_bm_bist.memory[sram_i] = $random(sram_seed);
+        i_SRAM_1P_behavioral_bm_bist.dr_r = $random(sram_seed);
+    end
+
     SRAM_1P_behavioral_bm_bist #(
 	.P_DATA_WIDTH(32),
 	.P_ADDR_WIDTH(9)
