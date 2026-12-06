@@ -7,6 +7,8 @@ on:
 jobs:
   gds:
     runs-on: ubuntu-24.04
+    env:
+      COLUMNS: "300"   # wide enough that LibreLane's timing tables are not truncated in the log
     steps:
       - name: checkout repo
         uses: actions/checkout@v6
@@ -17,6 +19,13 @@ jobs:
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
+
+      - name: Timing summary
+        if: always()
+        run: |
+          for f in runs/wokwi/*-openroad-stapostpnr/summary.rpt; do [ -f "$f" ] && { echo "== $f"; cat "$f"; }; done
+          for f in runs/wokwi/*-openroad-stapostpnr/*slow*/max.rpt; do [ -f "$f" ] && { echo "== $f"; head -n 120 "$f"; }; done
+          true
 
   precheck:
     needs: gds
