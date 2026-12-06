@@ -77,20 +77,33 @@ module RM_IHPSG13_1P_512x32_c2_bm_bist (
 
 `ifdef FUNCTIONAL  //  functional //
 
+    // pratik_jane change: 50 ps transport delay on the functional model's inputs and output.
+    // Zero-delay gate-level simulation puts the macro's clock a few delta cycles behind
+    // (or ahead of) the flops' clock because the clock tree has buffers. Without a delay the
+    // model can sample next-cycle inputs or show its new DOUT to flops in the same edge.
+    // Silicon timing is covered by STA, not by this simulation.
+    wire       #0.05 A_MEN_D = A_MEN;
+    wire       #0.05 A_WEN_D = A_WEN;
+    wire       #0.05 A_REN_D = A_REN;
+    wire [8:0] #0.05 A_ADDR_D = A_ADDR;
+    wire [31:0] #0.05 A_DIN_D = A_DIN;
+    wire [31:0] #0.05 A_BM_D = A_BM;
+    wire [31:0] A_DOUT_RAW;
+    assign #0.05 A_DOUT = A_DOUT_RAW;
 
     SRAM_1P_behavioral_bm_bist #(
 	.P_DATA_WIDTH(32),
 	.P_ADDR_WIDTH(9)
 	) i_SRAM_1P_behavioral_bm_bist (
                     .A_CLK(A_CLK),
-                    .A_MEN(A_MEN),
-                    .A_WEN(A_WEN),
-                    .A_REN(A_REN),
-                    .A_ADDR(A_ADDR),
+                    .A_MEN(A_MEN_D),
+                    .A_WEN(A_WEN_D),
+                    .A_REN(A_REN_D),
+                    .A_ADDR(A_ADDR_D),
                     .A_DLY(A_DLY),
-                    .A_DIN(A_DIN),
-                    .A_DOUT(A_DOUT), 
-                    .A_BM(A_BM), 
+                    .A_DIN(A_DIN_D),
+                    .A_DOUT(A_DOUT_RAW), 
+                    .A_BM(A_BM_D), 
                     .A_BIST_CLK(A_BIST_CLK),
                     .A_BIST_EN(A_BIST_EN),
                     .A_BIST_MEN(A_BIST_MEN),
