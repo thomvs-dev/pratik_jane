@@ -57,7 +57,8 @@
         "u_dmem.g_macro.u_mem": { "location": [452.96, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
-      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
+      "//": "LEF: PDK abstract with its Metal4 OBS strip notched over the split VDD!/VDDARRAY! columns (no metal there in the GDS); made by tools/sram_lef_notch.py, see docs/log.md.",
+      "lef": ["dir::macros/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
       "lib": {
         "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_512x32_c2_bm_bist_typ_1p20V_25C.lib"],
         "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_512x32_c2_bm_bist_fast_1p32V_m55C.lib"],

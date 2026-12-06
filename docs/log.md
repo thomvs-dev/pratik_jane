@@ -19,3 +19,19 @@
 - CI lockstep (seed 2023, LEN-2 table) caught a sim-only bug: CSR reads went through a Verilog
   function, and Icarus does not put module signals read inside a function in the `@(*)` list, so
   TSHARE read stale. Replaced with a plain CSR mux shared by EX and the host (EX has priority).
+
+## 2026-12-06: SRAM harden, PSM short on the VDD!/VDDARRAY! gap
+
+First gds run (0eef6f5) routed fully but OpenROAD.IRDropReport failed: PSM-0069
+on VPWR, caused by 34 PSM-0043 "shorts" where the full-height VPWR stripes over
+the bit-cell array columns cross the macro's Metal4 OBS strip at local y
+39.085-45.205 (the gap between each periphery VDD! column and the VDDARRAY!
+column above it). VGND (continuous VSS! columns) was clean.
+
+The real GDS has no Metal4 anywhere in that strip within 0.25 um of any of the
+32 split columns (checked by flattening RM_IHPSG13_1P_512x32_c2_bm_bist.gds at
+PDK e73adb40 with gdstk). So the short is an artefact of the LEF abstract.
+Fix: src/macros/ holds the PDK LEF with the strip notched over each split
+column (tools/sram_lef_notch.py), and config.json points MACROS.lef at it. GDS,
+lib and Verilog views still come from the PDK. Re-run the notch script if the
+PDK version changes.
