@@ -1,0 +1,744 @@
+// pe_core: v3 barrel core. IF -> RD -> EX -> MEM/WB, 4 hardware threads,
+// programmable slot table (pe_sched), RD-stage next PC and block decisions,
+// WB->RD bypass, event flags, mailboxes, TIME, CSRs and the host/debug bus.
+// implements R-CORE-02, R-CORE-09, R-SCHED-01..03, SC-3, SC-6, SC-9, SC-10, SC-11, SC-15, SC-17
+//
+// Same-thread spacing is at least 2 (enforced by pe_sched and the table rules), so:
+//  * the next PC of every instruction is decided in RD and drives the IMEM address
+//    directly when the same thread issues in the next cycle (v3 3.2);
+//  * the only register hazard is WB -> RD in the same cycle, handled by the bypass (v3 3.3);
+//  * every block decision is made in RD; shared-resource commits (WEV clear, SEND write)
+//    also happen in RD, thread-owned actions in EX (v3 3.4).
+// Nothing in EX or later changes a PC or squashes an instruction (design rule 12).
+//
+// Port, CRC, LCU, LA and match-unit instructions are decoded but are no-ops until their
+// blocks land (R3, R6, R7). The model (model/pe_model.py) mirrors that exactly.
+`default_nettype none
+
+module pe_core #(
+    parameter HAS_SCHED  = 1,
+    parameter HAS_BORROW = 1,
+    parameter HOST_TIMEOUT = 256        // SC-9
+) (
+    input  wire        clk,
+    input  wire        rst,             // synchronous active-high, from rst_sync
+
+    // IMEM (512 x 32, one-cycle synchronous read)
+    output wire        imem_men,
+    output wire        imem_wen,
+    output wire [8:0]  imem_addr,
+    output wire [31:0] imem_din,
+    output wire [31:0] imem_bm,
+    input  wire [31:0] imem_dout,
+
+    // DMEM (512 x 32)
+    output wire        dmem_men,
+    output wire        dmem_wen,
+    output wire [8:0]  dmem_addr,
+    output wire [31:0] dmem_din,
+    output wire [31:0] dmem_bm,
+    input  wire [31:0] dmem_dout,
+
+    // Host / debug bus (from host_spi). Hold h_req until h_ack (one-cycle pulse).
+    input  wire        h_req,
+    input  wire [3:0]  h_cmd,
+    input  wire [1:0]  h_thread,
+    input  wire [9:0]  h_addr,
+    input  wire [15:0] h_wdata,
+    output reg         h_ack,
+    output reg         h_err,
+    output reg  [15:0] h_rdata,
+
+    output wire [3:0]  running_o,
+    output wire        attn
+
+`ifdef PEFI
+    ,
+    // Retirement trace (simulation only): one record per instruction leaving RD.
+    output reg         t_valid,
+    output reg  [1:0]  t_thread,
+    output reg  [9:0]  t_pc,
+    output reg  [15:0] t_insn,
+    output reg         t_blocked,
+    output reg  [2:0]  t_slot,
+    output reg         t_borrowed,
+    output reg  [31:0] t_cycle       // TIME of the issue (IF) cycle
+`endif
+);
+`include "pe_isa.vh"
+
+    // host bus commands
+    localparam [3:0] D_IMEM_WR = 4'd1, D_IMEM_RD = 4'd2, D_DMEM_WR = 4'd3, D_DMEM_RD = 4'd4,
+                     D_CSR_WR  = 4'd5, D_CSR_RD  = 4'd6, D_RUN     = 4'd7, D_HALT    = 4'd8,
+                     D_STEP    = 4'd9, D_REG_RD  = 4'd10, D_REG_WR = 4'd11, D_STATUS = 4'd12,
+                     D_MBOX_WR = 4'd13, D_MBOX_RD = 4'd14;
+
+    integer i;
+
+    // ------------------------------------------------------------------
+    // Global state
+    // ------------------------------------------------------------------
+    reg [31:0] time_r;
+    always @(posedge clk) time_r <= rst ? 32'd0 : time_r + 32'd1;
+
+    reg  [3:0]  running, step_pend, blocked, illegal, run_refused;
+    reg  [2:0]  blk_reason [0:3];
+    reg  [9:0]  pc [0:3];
+    reg  [3:0]  fz, fc;                        // flags per thread
+    reg  [7:0]  evf;                           // event flags
+    reg  [15:0] mbox [0:3];
+    reg  [3:0]  mfull;
+
+    // scheduler CSRs
+    reg  [47:0] tab;
+    reg  [2:0]  len_m1;
+    reg         borrow_en;
+    reg         sched_err_run;                 // sticky: write while running (SC-11)
+    reg         sched_restart;
+
+    assign running_o = running;
+    assign attn = 1'b0;                        // ATTN sources arrive with the debug unit (R4)
+
+    // ------------------------------------------------------------------
+    // Table validity (v3 2.2), computed from the committed table
+    // ------------------------------------------------------------------
+    reg  [1:0] tv_err;
+    reg  [2:0] tv_idx;
+    reg  [3:0] owns, is_alt;
+    reg  [5:0] ta, tb;
+    reg  [2:0] j;
+    integer    iv;
+    always @(*) begin
+        tv_err = SERR_OK;
+        tv_idx = 3'd0;
+        ta = 6'd0; tb = 6'd0; j = 3'd0;
+        owns   = 4'd0;
+        is_alt = 4'd0;
+        if (len_m1 == 3'd0) begin
+            tv_err = SERR_LEN;
+        end else begin
+            for (iv = 7; iv >= 0; iv = iv - 1) begin
+                if (iv[2:0] <= len_m1) begin
+                    ta = tab[6*iv +: 6];
+                    j  = (iv[2:0] == len_m1) ? 3'd0 : iv[2:0] + 3'd1;
+                    tb = tab[6*j +: 6];
+                    if (ta[5]) owns[ta[4:3]] = 1'b1;
+                    if (ta[5] && ta[2] && borrow_en) is_alt[ta[1:0]] = 1'b1;
+                    if (ta[5] && tb[5] && ta[4:3] == tb[4:3]) begin
+                        tv_err = SERR_ADJACENT;
+                        tv_idx = iv[2:0];
+                    end
+                end
+            end
+        end
+    end
+    wire table_ok = (tv_err == SERR_OK);
+
+    // ------------------------------------------------------------------
+    // Pipeline registers
+    // ------------------------------------------------------------------
+    // IF
+    reg        if_valid, if_hit, if_borrowed, if_step;
+    reg [1:0]  if_thread;
+    reg [2:0]  if_slot;
+    reg [9:0]  if_pc;
+    // RD
+    reg        rd_valid, rd_borrowed;
+    reg [1:0]  rd_thread;
+    reg [2:0]  rd_slot, rd_ra, rd_rb;
+    reg [9:0]  rd_pc;
+    reg [15:0] rd_insn;
+    reg [31:0] rd_cycle;
+    // EX
+    reg        ex_valid;
+    reg [1:0]  ex_thread;
+    reg [9:0]  ex_pc;
+    reg [15:0] ex_insn;
+    reg [15:0] ex_a, ex_b, ex_mb;
+    reg        mfull_at_rd_ex;           // RECV/SEND: mailbox state seen in RD
+    // WB
+    reg        wb_we, wb_load, wb_half;
+    reg [1:0]  wb_thread;
+    reg [2:0]  wb_rd;
+    reg [15:0] wb_res;
+
+    // ------------------------------------------------------------------
+    // Scheduler
+    // ------------------------------------------------------------------
+    wire [3:0] op_rd = rd_insn[15:12];
+    wire rd_is_halt = rd_valid && op_rd == OP_SYS && rd_insn[11:8] == SYS_HALT;
+    reg  [3:0] halting;
+    always @(*) begin
+        halting = 4'd0;
+        if (rd_is_halt) halting[rd_thread] = 1'b1;
+    end
+    wire [3:0] elig_own = (running & ~halting) | step_pend;
+    wire [3:0] elig_alt = running & ~halting;
+
+    wire       n_valid, n_borrowed;
+    wire [1:0] n_thread;
+    wire [2:0] n_slot, cur_idx;
+    pe_sched #(.HAS_SCHED(HAS_SCHED), .HAS_BORROW(HAS_BORROW)) u_sched (
+        .clk(clk), .rst(rst), .tab_in(tab), .len_m1_in(len_m1), .borrow_en_in(borrow_en),
+        .restart(sched_restart), .elig_own(elig_own), .elig_alt(elig_alt),
+        .if_valid(if_valid), .if_thread(if_thread),
+        .n_valid(n_valid), .n_thread(n_thread), .n_slot(n_slot), .n_borrowed(n_borrowed),
+        .cur_idx(cur_idx));
+    wire n_step = n_valid && !n_borrowed && !running[n_thread] && step_pend[n_thread];
+
+    // ------------------------------------------------------------------
+    // Register file 4 x 8 x 16 with WB -> RD bypass
+    // ------------------------------------------------------------------
+    reg  [15:0] rf [0:31];
+    wire [15:0] wb_data = wb_load ? (wb_half ? dmem_dout[31:16] : dmem_dout[15:0]) : wb_res;
+
+    // host register read uses port B in a cycle with no instruction in RD
+    wire        h_regrd = h_req && h_cmd == D_REG_RD && h_addr[3] == 1'b0 && !rd_valid;
+    wire [1:0]  pb_thread = rd_valid ? rd_thread : h_thread;
+    wire [2:0]  pb_reg    = rd_valid ? rd_rb     : h_addr[2:0];
+    wire [15:0] ra_raw = rf[{rd_thread, rd_ra}];
+    wire [15:0] rb_raw = rf[{pb_thread, pb_reg}];
+    wire byp_a = wb_we && wb_thread == rd_thread && wb_rd == rd_ra;
+    wire byp_b = wb_we && wb_thread == pb_thread && wb_rd == pb_reg;
+    wire [15:0] va = byp_a ? wb_data : ra_raw;
+    wire [15:0] vb = byp_b ? wb_data : rb_raw;
+
+    // ------------------------------------------------------------------
+    // RD stage: decode, next PC, block decisions, shared commits
+    // ------------------------------------------------------------------
+    wire [3:0] sub_rd = rd_insn[11:8];
+    wire       nb_rd  = rd_insn[7];
+    wire [2:0] f_rd   = rd_insn[2:0];          // event flag index
+    wire [1:0] st_rd  = rd_insn[5:4];          // SEND target thread
+    wire [9:0] seq_pc = rd_pc + 10'd1;
+    wire       z_rd   = fz[rd_thread];
+    wire       c_rd   = fc[rd_thread];
+    wire [15:0] tdiff = time_r[15:0] - va;     // WAITT: release when TIME - T >= 0 (signed)
+
+    reg        blk;        // instruction blocks: retried at the thread's next issue
+    reg [2:0]  blk_why;
+    reg [9:0]  rd_npc;
+    reg        wev_clr, send_go, ill_rd;
+    always @(*) begin
+        blk = 1'b0; blk_why = BLK_NONE; wev_clr = 1'b0; send_go = 1'b0; ill_rd = 1'b0;
+        rd_npc = seq_pc;
+        case (op_rd)
+            OP_SYS: case (sub_rd)
+                SYS_WEV:   if (!evf[f_rd]) begin blk = 1'b1; blk_why = BLK_WEV; end
+                           else wev_clr = 1'b1;
+                SYS_JR:    rd_npc = va[9:0];
+                SYS_WAITT: if (tdiff[15]) begin blk = 1'b1; blk_why = BLK_WAITT; end
+                SYS_SEND:  if (mfull[st_rd]) begin
+                               if (!nb_rd) begin blk = 1'b1; blk_why = BLK_SEND; end
+                           end else send_go = 1'b1;
+                SYS_RECV:  if (!mfull[rd_thread] && !nb_rd) begin blk = 1'b1; blk_why = BLK_RECV; end
+                default: ;
+            endcase
+            OP_MOVG: if (rd_insn[2]) ill_rd = 1'b1;
+            OP_BCC: begin
+                case (rd_insn[11:10])
+                    BCC_Z:  if (z_rd)  rd_npc = rd_insn[9:0];
+                    BCC_NZ: if (!z_rd) rd_npc = rd_insn[9:0];
+                    BCC_C:  if (c_rd)  rd_npc = rd_insn[9:0];
+                    default: if (!c_rd) rd_npc = rd_insn[9:0];
+                endcase
+            end
+            OP_JMP:  if (rd_insn[11]) ill_rd = 1'b1; else rd_npc = rd_insn[9:0];
+            OP_DJNZ: if (va != 16'd1) rd_npc = rd_pc + {rd_insn[8], rd_insn[8:0]};
+            default: ;
+        endcase
+        if (blk) rd_npc = rd_pc;
+        if (!rd_valid) begin blk = 1'b0; wev_clr = 1'b0; send_go = 1'b0; ill_rd = 1'b0; end
+    end
+
+    // ------------------------------------------------------------------
+    // Fetch: per-thread 32-bit buffer + tag, address mux, IMEM arbitration
+    // ------------------------------------------------------------------
+    reg [31:0] fbuf [0:3];
+    reg [8:0]  ftag [0:3];
+    reg [3:0]  fvalid;
+
+    wire [9:0] fa = (rd_valid && rd_thread == n_thread) ? rd_npc : pc[n_thread];
+    wire       fhit = fvalid[n_thread] && ftag[n_thread] == fa[9:1];
+    wire       f_req = n_valid && !fhit;
+
+    wire [31:0] if_word = if_hit ? fbuf[if_thread] : imem_dout;
+    wire [15:0] if_insn = if_pc[0] ? if_word[31:16] : if_word[15:0];
+
+    // predecode register addresses in IF (keeps decode off the RD critical path)
+    reg [2:0] pd_ra, pd_rb;
+    always @(*) begin
+        pd_ra = if_insn[8:6];
+        pd_rb = if_insn[5:3];
+        case (if_insn[15:12])
+            OP_SYS:  pd_ra = if_insn[2:0];
+            OP_ALUI, OP_LDI, OP_DJNZ: pd_ra = if_insn[11:9];
+            OP_MOVG: pd_rb = if_insn[11:9];                // CMP rd, rs
+            OP_ST:   pd_rb = if_insn[11:9];                // store data
+            OP_CSR:  pd_ra = if_insn[10:8];
+            OP_CRC:  pd_ra = if_insn[10:8];
+            default: ;
+        endcase
+    end
+
+    // ------------------------------------------------------------------
+    // EX stage
+    // ------------------------------------------------------------------
+    wire [3:0]  op_ex  = ex_insn[15:12];
+    wire [3:0]  sub_ex = ex_insn[11:8];
+    wire [2:0]  rd_ex  = ex_insn[11:9];
+    wire [5:0]  imm6   = ex_insn[5:0];
+    wire [15:0] sext6  = {{10{imm6[5]}}, imm6};
+    wire [9:0]  ea     = ex_a[9:0] + {4'd0, imm6};    // DMEM halfword address
+    wire        ex_ld  = ex_valid && op_ex == OP_LD;
+    wire        ex_st  = ex_valid && op_ex == OP_ST;
+
+    // shifter shared by ALU (amount rt[3:0]) and ALUI (amount imm6, >= 16 saturates)
+    // operands decoded straight from the EX instruction (no feedback through the EX block)
+    wire        ex_is_alui = (op_ex == OP_ALUI);
+    wire [15:0] sh_in  = ex_a;
+    wire [4:0]  sh_amt = ex_is_alui ? ((imm6 > 6'd16) ? 5'd16 : imm6[4:0]) : {1'b0, ex_b[3:0]};
+    wire [2:0]  sh_fn  = ex_is_alui ? ex_insn[8:6] : ex_insn[2:0];
+    wire [1:0]  sh_kind = ex_is_alui ? ((sh_fn == ALUI_SLLI) ? 2'd0 : (sh_fn == ALUI_SRLI) ? 2'd1 : 2'd2)
+                                     : ((sh_fn == ALU_SLL)   ? 2'd0 : (sh_fn == ALU_SRL)   ? 2'd1 : 2'd2);
+    reg  [15:0] sh_out;
+    reg         sh_c;
+    reg  [31:0] sh_tmp;
+    always @(*) begin
+        // Left: C = last bit shifted out = in[16-amt]. Right: C = in[amt-1]. amt 0: C = 0.
+        sh_out = sh_in; sh_c = 1'b0; sh_tmp = 32'd0;
+        if (sh_amt != 5'd0) begin
+            case (sh_kind)
+                2'd0: begin
+                    sh_tmp = {16'd0, sh_in} << sh_amt;
+                    sh_out = sh_tmp[15:0];
+                    sh_c   = sh_tmp[16];
+                end
+                2'd1: begin
+                    sh_tmp = {sh_in, 16'd0} >> sh_amt;
+                    sh_out = sh_tmp[31:16];
+                    sh_c   = sh_tmp[15];
+                end
+                default: begin
+                    sh_tmp = $signed({sh_in, 16'd0}) >>> sh_amt;
+                    sh_out = sh_tmp[31:16];
+                    sh_c   = sh_tmp[15];
+                end
+            endcase
+        end
+    end
+
+    reg  [16:0] sum;
+    reg  [15:0] res;
+    reg         we, wz, wc, nz, nc;     // write rd, write Z, write C, new Z, new C
+    reg         sev, cev, recv_go;
+    reg  [15:0] csr_rd;
+    reg  [15:0] tshare;
+    always @(*) begin
+        we = 1'b0; wz = 1'b0; wc = 1'b0; nz = 1'b0; nc = 1'b0;
+        res = 16'd0; sum = 17'd0; sev = 1'b0; cev = 1'b0; recv_go = 1'b0;
+        case (op_ex)
+            OP_SYS: case (sub_ex)
+                SYS_SEV:  sev = 1'b1;
+                SYS_CEV:  cev = 1'b1;
+                SYS_GETT: begin we = 1'b1; res = time_r[15:0]; end
+                SYS_SEND: if (ex_insn[7]) begin wc = 1'b1; nc = mfull_at_rd_ex; end
+                SYS_RECV: begin
+                    if (!mfull_at_rd_ex) begin wc = ex_insn[7]; nc = 1'b1; end
+                    else begin we = 1'b1; res = ex_mb; recv_go = 1'b1; wc = ex_insn[7]; nc = 1'b0; end
+                end
+                SYS_MATCH: begin we = 1'b1; res = 16'd0; wz = 1'b1; nz = 1'b1; end  // SC-17, HAS_MATCH=0
+                default: ;
+            endcase
+            OP_ALU: begin
+                we = 1'b1; wz = 1'b1; wc = 1'b1;
+                case (ex_insn[2:0])
+                    ALU_ADD: begin sum = {1'b0, ex_a} + {1'b0, ex_b}; res = sum[15:0]; nc = sum[16]; end
+                    ALU_SUB: begin sum = {1'b0, ex_a} - {1'b0, ex_b}; res = sum[15:0]; nc = sum[16]; end
+                    ALU_AND: res = ex_a & ex_b;
+                    ALU_OR:  res = ex_a | ex_b;
+                    ALU_XOR: res = ex_a ^ ex_b;
+                    default: begin res = sh_out; nc = sh_c; end       // SLL, SRL, SRA
+                endcase
+                nz = (res == 16'd0);
+            end
+            OP_ADDI: begin we = 1'b1; res = ex_a + sext6; end
+            OP_LDI:  begin we = 1'b1; res = ex_insn[8] ? {ex_insn[7:0], ex_a[7:0]} : {8'd0, ex_insn[7:0]}; end
+            OP_ALUI: begin
+                case (ex_insn[8:6])
+                    ALUI_CMPI: begin
+                        sum = {1'b0, ex_a} - {11'd0, imm6};
+                        wz = 1'b1; wc = 1'b1; nz = (sum[15:0] == 16'd0); nc = sum[16];
+                    end
+                    ALUI_ANDI: begin we = 1'b1; wz = 1'b1; wc = 1'b1; res = ex_a & {10'd0, imm6}; nz = (res == 16'd0); end
+                    ALUI_SLLI: begin we = 1'b1; wz = 1'b1; wc = 1'b1; res = sh_out; nc = sh_c; nz = (res == 16'd0); end
+                    ALUI_SRLI: begin we = 1'b1; wz = 1'b1; wc = 1'b1; res = sh_out; nc = sh_c; nz = (res == 16'd0); end
+                    ALUI_SRAI: begin we = 1'b1; wz = 1'b1; wc = 1'b1; res = sh_out; nc = sh_c; nz = (res == 16'd0); end
+                    ALUI_BSET: begin we = 1'b1; res = ex_a |  (16'd1 << imm6[3:0]); end
+                    ALUI_BCLR: begin we = 1'b1; res = ex_a & ~(16'd1 << imm6[3:0]); end
+                    default:   begin wz = 1'b1; nz = !ex_a[imm6[3:0]]; end   // BTST
+                endcase
+            end
+            OP_MOVG: case (ex_insn[2:0])
+                MOVG_MOV: begin we = 1'b1; res = ex_a; end
+                MOVG_NOT: begin we = 1'b1; res = ~ex_a; wz = 1'b1; wc = 1'b1; nz = (res == 16'd0); end
+                MOVG_CMP: begin
+                    sum = {1'b0, ex_b} - {1'b0, ex_a};     // CMP rd, rs: flags of rd - rs
+                    wz = 1'b1; wc = 1'b1; nz = (sum[15:0] == 16'd0); nc = sum[16];
+                end
+                MOVG_PAR: begin wc = 1'b1; nc = ^ex_a; end
+                default: ;
+            endcase
+            OP_JMP:  if (ex_insn[11:10] == 2'b01) begin we = 1'b1; res = {6'd0, ex_pc + 10'd1}; end  // CALL
+            OP_DJNZ: begin we = 1'b1; res = ex_a - 16'd1; end
+            OP_CSR:  if (!ex_insn[11]) begin we = 1'b1; res = csr_rd; end
+            default: ;
+        endcase
+        if (!ex_valid) begin we = 1'b0; wz = 1'b0; wc = 1'b0; sev = 1'b0; cev = 1'b0; recv_go = 1'b0; end
+    end
+    wire [2:0] wdst = (op_ex == OP_JMP) ? 3'd7 :
+                      (op_ex == OP_SYS) ? ex_insn[2:0] :
+                      (op_ex == OP_CSR) ? ex_insn[10:8] : rd_ex;
+
+
+    // ------------------------------------------------------------------
+    // CSR read (EX). Thread writes: TSTAT W1C only. Scheduler CSRs are host-only (v3 2.3).
+    // ------------------------------------------------------------------
+    // TSHARE for the EX thread (or the host's thread): owned entries, LEN, min and max gap
+    wire [1:0] ts_thread = (ex_valid && op_ex == OP_CSR) ? ex_thread : h_thread;
+    reg [3:0] ts_cnt, ts_min, ts_max, ts_gap;
+    reg [3:0] k, p;
+    reg       found;
+    integer   it;
+    reg [5:0] te, tn;
+    always @(*) begin
+        ts_cnt = 4'd0; ts_min = 4'd15; ts_max = 4'd0;
+        te = 6'd0; tn = 6'd0; p = 4'd0; k = 4'd0; found = 1'b0; ts_gap = 4'd0;
+        for (it = 0; it < 8; it = it + 1) begin
+            te = tab[6*it +: 6];
+            if (it[2:0] <= len_m1 && te[5] && te[4:3] == ts_thread) begin
+                ts_cnt = ts_cnt + 4'd1;
+                found = 1'b0; ts_gap = 4'd0;
+                for (k = 1; k <= 8; k = k + 1) begin
+                    p = it[3:0] + k;
+                    if (p > {1'b0, len_m1}) p = p - {1'b0, len_m1} - 4'd1;
+                    tn = tab[6*p[2:0] +: 6];
+                    if (!found && k <= {1'b0, len_m1} + 4'd1 && tn[5] && tn[4:3] == ts_thread) begin
+                        found = 1'b1; ts_gap = k;
+                    end
+                end
+                if (ts_gap < ts_min) ts_min = ts_gap;
+                if (ts_gap > ts_max) ts_max = ts_gap;
+            end
+        end
+        if (ts_cnt == 4'd0) ts_min = 4'd0;
+        tshare = {ts_max, ts_min, {1'b0, len_m1} + 4'd1, ts_cnt};
+    end
+
+    wire [15:0] sched_stat;
+    reg  [1:0]  cnt_t [0:3];
+    reg  [5:0]  tc;
+    integer     m;
+    always @(*) begin
+        for (m = 0; m < 4; m = m + 1) cnt_t[m] = 2'd0;
+        for (m = 0; m < 8; m = m + 1) begin
+            tc = tab[6*m +: 6];
+            if (m[2:0] <= len_m1 && tc[5] && cnt_t[tc[4:3]] != 2'd3) cnt_t[tc[4:3]] = cnt_t[tc[4:3]] + 2'd1;
+        end
+    end
+    assign sched_stat = {cnt_t[3], cnt_t[2], cnt_t[1], cnt_t[0], cur_idx, tv_idx,
+                         sched_err_run ? SERR_RUNNING : tv_err};
+
+    function [15:0] csr_read(input [7:0] a, input [1:0] t);
+        begin
+            case (a)
+                CSR_TID:        csr_read = {14'd0, t};
+                CSR_TSTAT:      csr_read = {15'd0, illegal[t]};
+                CSR_TSHARE:     csr_read = tshare;
+                CSR_TIME_LO:    csr_read = time_r[15:0];
+                CSR_TIME_HI:    csr_read = time_r[31:16];
+                CSR_EVFLAGS:    csr_read = {8'd0, evf};
+                CSR_MBSTAT:     csr_read = {12'd0, mfull};
+                CSR_SCHED_CTRL: csr_read = {12'd0, borrow_en, len_m1};
+                CSR_SCHED_TAB0: csr_read = {2'd0, tab[11:6],  2'd0, tab[5:0]};
+                CSR_SCHED_TAB1: csr_read = {2'd0, tab[23:18], 2'd0, tab[17:12]};
+                CSR_SCHED_TAB2: csr_read = {2'd0, tab[35:30], 2'd0, tab[29:24]};
+                CSR_SCHED_TAB3: csr_read = {2'd0, tab[47:42], 2'd0, tab[41:36]};
+                CSR_SCHED_STAT: csr_read = sched_stat;
+                default:        csr_read = 16'd0;
+            endcase
+        end
+    endfunction
+    always @(*) csr_rd = csr_read(ex_insn[7:0], ex_thread);
+
+    // ------------------------------------------------------------------
+    // Host / debug bus
+    // ------------------------------------------------------------------
+    reg  [8:0]  h_wait;
+    reg         h_rdpend_i, h_rdpend_d;        // memory read issued last cycle
+    reg         h_rdhalf;
+    wire        h_imem   = h_req && (h_cmd == D_IMEM_WR || h_cmd == D_IMEM_RD) && !h_rdpend_i;
+    wire        h_dmem   = h_req && (h_cmd == D_DMEM_WR || h_cmd == D_DMEM_RD) && !h_rdpend_d;
+    wire        h_imem_go = h_imem && !f_req;              // owner wins (F3)
+    wire        h_dmem_go = h_dmem && !(ex_ld || ex_st);
+    wire        any_run  = |running;
+    // host mailbox access waits for a cycle with no SEND/RECV in RD and no RECV in EX
+    wire        mb_busy  = (rd_valid && op_rd == OP_SYS && (sub_rd == SYS_SEND || sub_rd == SYS_RECV)) ||
+                           (ex_valid && op_ex == OP_SYS && sub_ex == SYS_RECV);
+
+    // ------------------------------------------------------------------
+    // Memory ports
+    // ------------------------------------------------------------------
+    assign imem_men  = f_req || h_imem_go;
+    assign imem_wen  = !f_req && h_imem_go && h_cmd == D_IMEM_WR;
+    assign imem_addr = f_req ? fa[9:1] : h_addr[9:1];
+    assign imem_din  = {h_wdata, h_wdata};
+    assign imem_bm   = h_addr[0] ? 32'hFFFF_0000 : 32'h0000_FFFF;
+
+    wire        core_dm  = ex_ld || ex_st;
+    assign dmem_men  = core_dm || h_dmem_go;
+    assign dmem_wen  = core_dm ? ex_st : (h_cmd == D_DMEM_WR);
+    assign dmem_addr = core_dm ? ea[9:1] : h_addr[9:1];
+    assign dmem_din  = core_dm ? {ex_b, ex_b} : {h_wdata, h_wdata};
+    assign dmem_bm   = (core_dm ? ea[0] : h_addr[0]) ? 32'hFFFF_0000 : 32'h0000_FFFF;
+
+    // ------------------------------------------------------------------
+    // Sequential logic
+    // ------------------------------------------------------------------
+    wire rd_go = rd_valid && !blk;      // instruction continues to EX
+
+    always @(posedge clk) begin
+        if (rst) begin
+            if_valid <= 1'b0; rd_valid <= 1'b0; ex_valid <= 1'b0; wb_we <= 1'b0; wb_load <= 1'b0;
+            if_hit <= 1'b0; if_borrowed <= 1'b0; if_step <= 1'b0; if_thread <= 2'd0; if_slot <= 3'd0; if_pc <= 10'd0;
+            rd_thread <= 2'd0; rd_slot <= 3'd0; rd_ra <= 3'd0; rd_rb <= 3'd0; rd_pc <= 10'd0; rd_insn <= 16'd0;
+            rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
+            ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
+            mfull_at_rd_ex <= 1'b0;
+            wb_thread <= 2'd0; wb_rd <= 3'd0; wb_res <= 16'd0; wb_half <= 1'b0;
+            running <= 4'd0; step_pend <= 4'd0; blocked <= 4'd0; illegal <= 4'd0; run_refused <= 4'd0;
+            fz <= 4'd0; fc <= 4'd0; mfull <= 4'd0; fvalid <= 4'd0;
+            tab <= {CSR_SCHED_TAB3_RST[13:8], CSR_SCHED_TAB3_RST[5:0], CSR_SCHED_TAB2_RST[13:8], CSR_SCHED_TAB2_RST[5:0],
+                    CSR_SCHED_TAB1_RST[13:8], CSR_SCHED_TAB1_RST[5:0], CSR_SCHED_TAB0_RST[13:8], CSR_SCHED_TAB0_RST[5:0]};
+            len_m1 <= CSR_SCHED_CTRL_RST[2:0]; borrow_en <= CSR_SCHED_CTRL_RST[3];
+            sched_err_run <= 1'b0; sched_restart <= 1'b0;
+            h_ack <= 1'b0; h_err <= 1'b0; h_rdata <= 16'd0; h_wait <= 9'd0;
+            h_rdpend_i <= 1'b0; h_rdpend_d <= 1'b0; h_rdhalf <= 1'b0;
+            for (i = 0; i < 4; i = i + 1) begin
+                pc[i] <= 10'd0; blk_reason[i] <= 3'd0; mbox[i] <= 16'd0; fbuf[i] <= 32'd0; ftag[i] <= 9'd0;
+            end
+            for (i = 0; i < 32; i = i + 1) rf[i] <= 16'd0;
+        end else begin
+            sched_restart <= 1'b0;
+
+            // ---------------- IF ----------------
+            if_valid    <= n_valid;
+            if_thread   <= n_thread;
+            if_slot     <= n_slot;
+            if_borrowed <= n_borrowed;
+            if_step     <= n_step;
+            if_pc       <= fa;
+            if_hit      <= fhit;
+            if (n_step) step_pend[n_thread] <= 1'b0;
+            if (if_valid && !if_hit) begin
+                fbuf[if_thread]   <= imem_dout;
+                ftag[if_thread]   <= if_pc[9:1];
+                fvalid[if_thread] <= 1'b1;
+            end
+
+            // ---------------- IF -> RD ----------------
+            rd_valid    <= if_valid;
+            rd_thread   <= if_thread;
+            rd_slot     <= if_slot;
+            rd_borrowed <= if_borrowed;
+            rd_pc       <= if_pc;
+            rd_insn     <= if_insn;
+            rd_ra       <= pd_ra;
+            rd_rb       <= pd_rb;
+            rd_cycle    <= time_r;
+
+            // ---------------- RD ----------------
+            if (rd_valid) begin
+                pc[rd_thread]         <= rd_npc;
+                blocked[rd_thread]    <= blk;
+                blk_reason[rd_thread] <= blk_why;
+                if (ill_rd) illegal[rd_thread] <= 1'b1;
+                if (rd_is_halt) running[rd_thread] <= 1'b0;
+            end
+            if (send_go) begin
+                mbox[st_rd]  <= va;
+                mfull[st_rd] <= 1'b1;
+            end
+
+            // ---------------- RD -> EX ----------------
+            ex_valid  <= rd_go;
+            ex_thread <= rd_thread;
+            ex_pc     <= rd_pc;
+            ex_insn   <= rd_insn;
+            ex_a      <= va;
+            ex_b      <= vb;
+            ex_mb     <= mbox[rd_thread];
+            mfull_at_rd_ex <= (op_rd == OP_SYS && sub_rd == SYS_SEND) ? mfull[st_rd] : mfull[rd_thread];
+
+            // ---------------- EX ----------------
+            if (wz) fz[ex_thread] <= nz;
+            if (wc) fc[ex_thread] <= nc;
+            if (recv_go) mfull[ex_thread] <= 1'b0;
+            if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[0])
+                illegal[ex_thread] <= 1'b0;
+
+            // ---------------- EX -> WB ----------------
+            wb_we     <= we;
+            wb_load   <= ex_ld;
+            wb_half   <= ea[0];
+            wb_thread <= ex_thread;
+            wb_rd     <= ex_ld ? rd_ex : wdst;
+            wb_res    <= res;
+            if (ex_ld) wb_we <= 1'b1;
+
+            // ---------------- WB ----------------
+            if (wb_we) rf[{wb_thread, wb_rd}] <= wb_data;
+
+            // ---------------- fetch-buffer invalidation (SC-6) ----------------
+            if (imem_men && imem_wen) fvalid <= 4'd0;
+
+            // ---------------- host / debug bus ----------------
+            h_ack <= 1'b0;
+            h_err <= 1'b0;
+            if (h_rdpend_i) begin
+                h_rdpend_i <= 1'b0;
+                h_rdata <= h_rdhalf ? imem_dout[31:16] : imem_dout[15:0];
+                h_ack <= 1'b1;
+            end
+            if (h_rdpend_d) begin
+                h_rdpend_d <= 1'b0;
+                h_rdata <= h_rdhalf ? dmem_dout[31:16] : dmem_dout[15:0];
+                h_ack <= 1'b1;
+            end
+            if (h_req && !h_ack && !h_rdpend_i && !h_rdpend_d) begin
+                h_wait <= h_wait + 9'd1;
+                case (h_cmd)
+                    D_IMEM_WR, D_DMEM_WR: if (h_imem_go || h_dmem_go) begin h_ack <= 1'b1; h_wait <= 9'd0; end
+                    D_IMEM_RD: if (h_imem_go) begin h_rdpend_i <= 1'b1; h_rdhalf <= h_addr[0]; h_wait <= 9'd0; end
+                    D_DMEM_RD: if (h_dmem_go) begin h_rdpend_d <= 1'b1; h_rdhalf <= h_addr[0]; h_wait <= 9'd0; end
+                    D_CSR_RD: begin h_rdata <= csr_read(h_addr[7:0], h_thread); h_ack <= 1'b1; end
+                    D_CSR_WR: begin
+                        h_ack <= 1'b1;
+                        if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
+                            if (any_run) begin
+                                sched_err_run <= 1'b1;               // SC-11
+                                h_err <= 1'b1;
+                            end else begin
+                                sched_err_run <= 1'b0;
+                                sched_restart <= 1'b1;
+                                case (h_addr[7:0])
+                                    CSR_SCHED_CTRL: begin len_m1 <= h_wdata[2:0]; borrow_en <= h_wdata[3]; end
+                                    CSR_SCHED_TAB0: begin tab[5:0]   <= h_wdata[5:0]; tab[11:6]  <= h_wdata[13:8]; end
+                                    CSR_SCHED_TAB1: begin tab[17:12] <= h_wdata[5:0]; tab[23:18] <= h_wdata[13:8]; end
+                                    CSR_SCHED_TAB2: begin tab[29:24] <= h_wdata[5:0]; tab[35:30] <= h_wdata[13:8]; end
+                                    default:        begin tab[41:36] <= h_wdata[5:0]; tab[47:42] <= h_wdata[13:8]; end
+                                endcase
+                            end
+                        end else if (h_addr[7:0] == CSR_TSTAT && h_wdata[0]) begin
+                            illegal[h_thread] <= 1'b0;
+                        end
+                    end
+                    D_RUN: begin
+                        h_ack <= 1'b1;
+                        for (i = 0; i < 4; i = i + 1) if (h_wdata[i]) begin
+                            if (table_ok && (owns[i] || is_alt[i])) begin
+                                running[i] <= 1'b1; run_refused[i] <= 1'b0;
+                            end else begin
+                                run_refused[i] <= 1'b1;            // NOSLOT / SCHEDBAD (SC-15)
+                            end
+                        end
+                    end
+                    D_HALT: begin
+                        h_ack <= 1'b1;
+                        for (i = 0; i < 4; i = i + 1) if (h_wdata[i]) begin running[i] <= 1'b0; step_pend[i] <= 1'b0; end
+                    end
+                    D_STEP: begin
+                        h_ack <= 1'b1;
+                        for (i = 0; i < 4; i = i + 1) if (h_wdata[i] && !running[i] && owns[i] && table_ok) step_pend[i] <= 1'b1;
+                    end
+                    D_REG_RD: begin
+                        if (h_addr[3]) begin
+                            h_ack <= 1'b1;
+                            case (h_addr[2:0])
+                                3'd0:    h_rdata <= {6'd0, pc[h_thread]};
+                                3'd1:    h_rdata <= {14'd0, fc[h_thread], fz[h_thread]};
+                                3'd3:    h_rdata <= {8'd0, blk_reason[h_thread], illegal[h_thread], blocked[h_thread],
+                                                     step_pend[h_thread], run_refused[h_thread], running[h_thread]};
+                                default: h_rdata <= 16'd0;          // 2: breakpoint (debug unit, R4)
+                            endcase
+                        end else if (h_regrd) begin
+                            h_ack <= 1'b1; h_rdata <= vb; h_wait <= 9'd0;
+                        end
+                    end
+                    D_REG_WR: begin
+                        if (running[h_thread]) begin
+                            h_ack <= 1'b1; h_err <= 1'b1;
+                        end else if (h_addr[3]) begin
+                            h_ack <= 1'b1;
+                            case (h_addr[2:0])
+                                3'd0: pc[h_thread] <= h_wdata[9:0];
+                                3'd1: begin fz[h_thread] <= h_wdata[0]; fc[h_thread] <= h_wdata[1]; end
+                                default: ;
+                            endcase
+                        end else if (!wb_we) begin
+                            rf[{h_thread, h_addr[2:0]}] <= h_wdata;
+                            h_ack <= 1'b1; h_wait <= 9'd0;
+                        end
+                    end
+                    D_STATUS: begin
+                        h_ack <= 1'b1;
+                        h_rdata <= h_addr[0] ? {4'd0, run_refused, illegal, 2'd0, sched_err_run ? SERR_RUNNING : tv_err}
+                                             : {step_pend, blocked, 4'd0, running};
+                    end
+                    D_MBOX_WR: if (!mb_busy) begin
+                        h_ack <= 1'b1;
+                        if (mfull[h_thread]) h_err <= 1'b1;
+                        else begin mbox[h_thread] <= h_wdata; mfull[h_thread] <= 1'b1; end
+                    end
+                    D_MBOX_RD: if (!mb_busy) begin
+                        h_ack <= 1'b1;
+                        h_rdata <= mbox[h_thread];
+                        h_err <= !mfull[h_thread];
+                        mfull[h_thread] <= 1'b0;
+                    end
+                    default: begin h_ack <= 1'b1; h_err <= 1'b1; end
+                endcase
+                if (h_wait == HOST_TIMEOUT[8:0] - 9'd1) begin   // SC-9: give up, report BUSY
+                    h_ack <= 1'b1; h_err <= 1'b1; h_wait <= 9'd0;
+                end
+            end
+            if (!h_req) h_wait <= 9'd0;
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // Event flags: set wins over clear (SC-10)
+    // ------------------------------------------------------------------
+    integer ie;
+    always @(posedge clk) begin
+        if (rst) evf <= 8'd0;
+        else for (ie = 0; ie < 8; ie = ie + 1) begin
+            if (sev && ex_insn[2:0] == ie[2:0]) evf[ie] <= 1'b1;
+            else if ((cev && ex_insn[2:0] == ie[2:0]) || (wev_clr && f_rd == ie[2:0])) evf[ie] <= 1'b0;
+        end
+    end
+
+`ifdef PEFI
+    always @(posedge clk) begin
+        t_valid    <= rd_valid && !rst;
+        t_thread   <= rd_thread;
+        t_pc       <= rd_pc;
+        t_insn     <= rd_insn;
+        t_blocked  <= blk;
+        t_slot     <= rd_slot;
+        t_borrowed <= rd_borrowed;
+        t_cycle    <= rd_cycle;
+    end
+`endif
+
+endmodule

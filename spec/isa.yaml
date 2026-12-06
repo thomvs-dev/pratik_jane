@@ -1,0 +1,128 @@
+# Protocol emulator ISA, single source of truth for encodings.
+# tools/gen.py turns this into src/pe_isa.vh and model/pe_consts.py.
+# Encodings come from here; behaviour is written independently in the RTL
+# and in model/pe_model.py from docs/isa.md (rtl-implementation-plan.md section 3).
+version: 3
+
+opcodes:            # bits [15:12]
+  SYS:   0x0
+  ALU:   0x1
+  ADDI:  0x2
+  LDI:   0x3        # [8] H selects LDIH
+  ALUI:  0x4
+  MOVG:  0x5        # MOV / NOT / CMP / PAR
+  BCC:   0x6
+  JMP:   0x7        # [11:10] 00 JMP, 01 CALL, 1x reserved
+  DJNZ:  0x8
+  WAIT:  0x9        # port (R3)
+  PINS:  0xA        # port (R3)
+  PCTL:  0xB        # port (R3)
+  LD:    0xC
+  ST:    0xD
+  CSR:   0xE        # [11] W
+  CRC:   0xF        # helper (R6)
+
+sys_sub:            # SYS bits [11:8]
+  NOP:   0x0
+  HALT:  0x1
+  SEV:   0x2
+  CEV:   0x3
+  WEV:   0x4
+  TRIG:  0x5        # LA (R7)
+  JR:    0x6
+  GETT:  0x7
+  GETTS: 0x8        # port (R3)
+  SETPT: 0x9        # port (R3)
+  WAITT: 0xA
+  SEND:  0xB
+  RECV:  0xC
+  PUSH:  0xD        # port (R3)
+  PULL:  0xE        # port (R3)
+  MATCH: 0xF        # match unit (v3 section 13); HAS_MATCH=0 -> rd=0, Z=1 (SC-17)
+
+alu_fn:             # ALU bits [2:0]
+  ADD: 0
+  SUB: 1
+  AND: 2
+  OR:  3
+  XOR: 4
+  SLL: 5
+  SRL: 6
+  SRA: 7
+
+alui_fn:            # ALUI bits [8:6]
+  CMPI: 0
+  ANDI: 1
+  SLLI: 2
+  SRLI: 3
+  SRAI: 4
+  BSET: 5
+  BCLR: 6
+  BTST: 7
+
+movg_fn:            # MOVG bits [2:0]; 4..7 reserved (NOP + ILLEGAL, SC-3)
+  MOV: 0
+  NOT: 1
+  CMP: 2
+  PAR: 3
+
+bcc_cond:           # BCC bits [11:10]
+  Z:  0
+  NZ: 1
+  C:  2
+  NC: 3
+
+blocked_reason:     # thread status reason codes
+  NONE:    0
+  WEV:     1
+  WAITT:   2
+  SEND:    3
+  RECV:    4
+  PORT:    5        # R3
+  CRCBUSY: 6        # R6
+  PARKED:  7        # HAS_LEND only
+
+csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
+  TID:        {addr: 0x00, access: RO,  reset: 0}
+  TSTAT:      {addr: 0x01, access: W1C, reset: 0, fields: {ILLEGAL: 0}}
+  TSHARE:     {addr: 0x02, access: RO,  reset: 0}
+  TIME_LO:    {addr: 0x04, access: RO,  reset: 0}
+  TIME_HI:    {addr: 0x05, access: RO,  reset: 0}
+  EVFLAGS:    {addr: 0x08, access: RO,  reset: 0}
+  MBSTAT:     {addr: 0x09, access: RO,  reset: 0}
+  SCHED_CTRL: {addr: 0x10, access: HOST, reset: 0x0003}
+  SCHED_TAB0: {addr: 0x11, access: HOST, reset: 0x2820}   # entries 0,1 = T0,T1 EN=1
+  SCHED_TAB1: {addr: 0x12, access: HOST, reset: 0x3830}   # entries 2,3 = T2,T3 EN=1
+  SCHED_TAB2: {addr: 0x13, access: HOST, reset: 0x0000}
+  SCHED_TAB3: {addr: 0x14, access: HOST, reset: 0x0000}
+  SCHED_STAT: {addr: 0x15, access: RO,  reset: 0}
+  # 0x20-0x3F ports (R3), 0x40-0x4F CRC (R6), 0x50-0x57 LCU (R6),
+  # 0x60-0x6F LA (R7), 0x70-0x77 pins (R4), 0x78-0x7F MT_* match unit (reserved)
+
+sched_err:
+  OK:       0
+  ADJACENT: 1
+  LEN:      2
+  RUNNING:  3
+
+host_cmd:           # SPI command byte (v2 table + v3 section 5.3)
+  WR_IMEM:    0x01
+  RD_IMEM:    0x02
+  WR_DMEM:    0x03
+  RD_DMEM:    0x04
+  WR_CSR:     0x05
+  RD_CSR:     0x06
+  RUN:        0x10
+  HALT:       0x11
+  STEP:       0x12
+  SET_PC:     0x13
+  SCHED_LOAD: 0x15
+  SCHED_READ: 0x16
+  STATUS:     0x20
+  RD_THREAD:  0x21
+  WR_THREAD:  0x22
+  MBOX_WR:    0x30
+  MBOX_RD:    0x31
+  ID:         0x7F
+
+id_magic: 0x5045

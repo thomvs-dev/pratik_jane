@@ -1,0 +1,62 @@
+# Tiny Tapeout project information
+project:
+  title:        "Protocol Emulator (barrel core with timed ports)"      # Project title
+  author:       "Thomas"      # Your name
+  discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
+  description:  "4-thread barrel CPU with a programmable slot table and timed I/O ports that runs UART, SPI, I2C, USB-LS, CAN, 10BASE-T and more as firmware"
+  language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
+  clock_hz:     48000000  # 48 MHz for USB-LS, 40 MHz for 10BASE-T; constrained at 66.7 MHz (src/config.json)
+
+  # How many tiles your design occupies? A single tile is about 202x155 uM.
+  tiles: "8x4"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_thomvs_pe"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  source_files:
+    - "tt_um_thomvs_pe.v"
+    - "rst_sync.v"
+    - "host_spi.v"
+    - "pe_core.v"
+    - "pe_sched.v"
+    - "sram_wrap.v"
+    - "sram_bb.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+pinout:
+  # Inputs
+  ui[0]: "I8 general input"
+  ui[1]: "I9 general input"
+  ui[2]: "I10 general input"
+  ui[3]: "I11 general input"
+  ui[4]: "I12 general input"
+  ui[5]: "HOST_SCK"
+  ui[6]: "HOST_CS_n"
+  ui[7]: "HOST_MOSI"
+
+  # Outputs
+  uo[0]: "O8 general output"
+  uo[1]: "O9 general output"
+  uo[2]: "O10 general output"
+  uo[3]: "O11 general output"
+  uo[4]: "O12 general output"
+  uo[5]: "O13 general output"
+  uo[6]: "ATTN"
+  uo[7]: "HOST_MISO"
+
+  # Bidirectional pins
+  uio[0]: "IO0 (O0/I0)"
+  uio[1]: "IO1 (O1/I1)"
+  uio[2]: "IO2 (O2/I2)"
+  uio[3]: "IO3 (O3/I3)"
+  uio[4]: "IO4 (O4/I4)"
+  uio[5]: "IO5 (O5/I5)"
+  uio[6]: "IO6 (O6/I6)"
+  uio[7]: "IO7 (O7/I7)"
+
+# Do not change!
+yaml_version: 6
