@@ -67,7 +67,7 @@ SYSR = {"jr": K.SYS_JR, "gett": K.SYS_GETT, "waitt": K.SYS_WAITT, "recv": K.SYS_
 PINS = {"setp": K.PINS_SETP, "outp": K.PINS_OUTP, "inp": K.PINS_INP, "setoe": K.PINS_SETOE}
 PCTL = {"start_tx": K.PCTL_START_TX, "start_rx": K.PCTL_START_RX, "start_txrx": K.PCTL_START_TXRX,
         "stop": K.PCTL_STOP, "flush": K.PCTL_FLUSH, "setmode": K.PCTL_SETMODE, "clrflags": K.PCTL_CLRFLAGS,
-        "crcclr": K.PCTL_CRCCLR}
+        "crcclr": K.PCTL_CRCCLR, "la_arm": K.PCTL_LA_ARM, "la_stop": K.PCTL_LA_STOP}
 
 
 def encode(mn, ops, pc, labels):

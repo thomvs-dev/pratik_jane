@@ -103,3 +103,20 @@ PDK version changes.
 - Mutations: 8 seeded LCU/port bugs caught by the directed tests. One more (EOP extension 2
   instead of 3 ticks) produces an identical wire waveform: only BUSY lasts one tick less.
 - Area (yosys, slow lib, flat): 396k -> 413k um2 (LCU 8.7k; each port +2.8k for the stall hooks).
+
+## 2026-12-07: R7, logic analyzer
+
+- Capture engine (docs/la.md): 16 input pins into a DMEM ring of 2^SZ words, edge mode (masked
+  changes) or sample mode, prescaler PRE, 32-bit words {pins, dt} with continuation at dt 0x7FFF,
+  `TRIG tag` markers {tag, thread}, FORCE, POST count, TIDX/TTIME, OVF/WRAP. Owner > LA > host on
+  DMEM through a 2-entry FIFO; a full FIFO drops the word and sets OVF, threads never wait.
+- CSRs 0x60-0x67 for threads and the host (no owner; the LA cannot change thread timing), so no
+  new host SPI commands. Pattern trigger left to the match unit (v3 section 13).
+- Tests (test_la.py): edge capture rebuilt from the stimulus (exact dt, masked-only changes not
+  recorded); sample + TRIG + POST + ring contents, TIDX, TTIME against an oracle; FORCE with
+  WRAP exactly at the ring size; four threads storing in nearly every cycle keep their issue
+  spacing while the LA sets OVF; LA-heavy random lockstep over random tables. The bench now
+  stops the LA before every readback and compares the LA CSRs.
+- Mutations: 10 seeded LA bugs (dt step, mask, prescale, POST count, TIDX, DMEM priority,
+  marker thread, WRAP, TTIME, first-word dt) are all caught by the directed tests.
+- Area (yosys, slow lib, flat): 413k -> 433k um2 (pe_la 20.2k).

@@ -2,7 +2,7 @@
 # LibreLane in tt-gds-action does that. @LIB@, @SRAMLIB@ and @PERIOD_PS@ are filled in by sta.sh.
 read_liberty -lib @LIB@
 read_liberty -lib @SRAMLIB@
-read_verilog -I../src -DSYNTHESIS ../src/tt_um_thomvs_pe.v ../src/pe_core.v ../src/pe_sched.v ../src/pe_port.v ../src/pe_crc.v ../src/pe_lcu.v ../src/host_spi.v ../src/sram_wrap.v ../src/rst_sync.v
+read_verilog -I../src -DSYNTHESIS ../src/tt_um_thomvs_pe.v ../src/pe_core.v ../src/pe_sched.v ../src/pe_port.v ../src/pe_crc.v ../src/pe_lcu.v ../src/pe_la.v ../src/host_spi.v ../src/sram_wrap.v ../src/rst_sync.v
 chparam -set MEM_KIND 1 tt_um_thomvs_pe
 hierarchy -check -top tt_um_thomvs_pe
 synth -top tt_um_thomvs_pe -flatten

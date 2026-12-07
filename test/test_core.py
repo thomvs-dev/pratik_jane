@@ -33,6 +33,7 @@ CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
 CRC_CSRS = [0x40, 0x41, 0x42, 0x43, 0x44, 0x48, 0x49, 0x4A, 0x4B, 0x4C]
+LA_CSRS = list(range(0x60, 0x68)) + [0x68]
 PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
 
 
@@ -161,6 +162,10 @@ class Bench:
 
     async def readback(self):
         st = {"regs": [], "pc": [], "z": [], "c": [], "ill": []}
+        # stop the logic analyzer so DMEM stops changing, and let its FIFO drain
+        _, _, t = await self.op(D_CSR_WR, addr=K.CSR_LA_CTRL, wdata=2)
+        self.events.append((t - 1, "csrt", (0, K.CSR_LA_CTRL, 2)))
+        await self.wait(4)
         for t in range(4):
             st["regs"].append([(await self.op(D_REG_RD, thread=t, addr=r))[0] for r in range(8)])
             st["pc"].append((await self.op(D_REG_RD, thread=t, addr=8))[0])
@@ -182,7 +187,7 @@ class Bench:
         st["pinown"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_PINOWN_LO, K.CSR_PINOWN_HI)]
         st["odfl"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_ODEN, K.CSR_FILT)]
         st["hown"] = (await self.op(D_CSR_RD, addr=K.CSR_HOWN))[0]
-        for a in CRC_CSRS:                    # CRC units keep snooping running ports
+        for a in CRC_CSRS + LA_CSRS:          # CRC units keep snooping running ports
             v, _, when = await self.op(D_CSR_RD, addr=a)
             st["port"].append((when - 1, None, a, v))
         return st
@@ -210,6 +215,8 @@ def replay(model, events, end, st=None):
                 model.halt(arg)
             elif kind == "step":
                 model.step_req(arg)
+            elif kind == "csrt":               # host CSR write acknowledged in cycle t + 1
+                model.host_csr_write(*arg)
             elif kind == "table":
                 ln, br, tab = arg
                 model.load_table(ln, br, tab, t + 2)
@@ -737,7 +744,7 @@ async def test_borrowing(dut):
         replay(model, b.events, await b.now(), st)
         compare(model, st, b.trace, dut._log)
         # per-thread issue counts over a steady window of 4 * 50 cycles
-        recs = [r for r in b.trace if 200 <= r[0] - b.events[-2][0] < 400]
+        recs = [r for r in b.trace if 200 <= r[0] - [e for e in b.events if e[1] == "run"][-1][0] < 400]
         got = {t: sum(1 for r in recs if r[1] == t) / 50 for t in range(4)}
         for t in range(4):
             assert abs(got[t] - share.get(t, 0)) < 0.05, f"table {table}: thread {t} issued {got[t]} per turn"

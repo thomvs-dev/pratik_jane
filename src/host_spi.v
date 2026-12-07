@@ -16,7 +16,8 @@
 //   22 WR_THREAD thread idx d_hi d_lo          (idx 0-7 regs, 8 PC, 9 flags, 10 bp, 11 status)
 //   30 MBOX_WR thread d_hi d_lo                31 MBOX_RD thread dummy ->stat ->d_hi ->d_lo
 //   7F ID ->0x50 ->0x45 ->0x00 ->version
-// Not yet: 0x14 ROMSEL (boot ROM, R5), 0x16 SCHED_READ (use RD_CSR), 0x4x LA (R7).
+// Not yet: 0x14 ROMSEL (boot ROM, R5), 0x16 SCHED_READ (use RD_CSR). The logic analyzer is
+// driven through WR_CSR/RD_CSR 0x60-0x67 (docs/la.md), so v2's 0x40-0x42 LA commands are not needed.
 `default_nettype none
 
 module host_spi (

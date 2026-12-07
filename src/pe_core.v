@@ -11,8 +11,8 @@
 //    also happen in RD, thread-owned actions in EX (v3 3.4).
 // Nothing in EX or later changes a PC or squashes an instruction (design rule 12).
 //
-// LCU, LA and match-unit instructions are decoded but are no-ops until their blocks land
-// (R6, R7). Ports since R3/R4, CRC units since R6. The model mirrors that exactly.
+// Match-unit instructions are decoded but are no-ops until the block lands (P2 slot).
+// Ports since R3/R4, CRC units and LCU since R6, logic analyzer since R7.
 `default_nettype none
 
 module pe_core #(
@@ -576,7 +576,8 @@ module pe_core #(
             CSR_HOWN:       csr_rd = {10'd0, hown};
             default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] :
                                      (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] :
-                                     (csr_a[7:2] == 6'b010100 && !(csr_ex && hown[5:4] != ex_thread)) ? l_rd : 16'd0;
+                                     (csr_a[7:2] == 6'b010100 && !(csr_ex && hown[5:4] != ex_thread)) ? l_rd :
+                                     (csr_a[7:3] == 5'b01100) ? la_rd : 16'd0;
         endcase
     end
 
@@ -589,7 +590,11 @@ module pe_core #(
     wire        h_imem   = h_req && (h_cmd == D_IMEM_WR || h_cmd == D_IMEM_RD) && !h_rdpend_i;
     wire        h_dmem   = h_req && (h_cmd == D_DMEM_WR || h_cmd == D_DMEM_RD) && !h_rdpend_d;
     wire        h_imem_go = h_imem && !f_req;              // owner wins (F3)
-    wire        h_dmem_go = h_dmem && !(ex_ld || ex_st);
+    wire        la_we;                                    // logic analyzer (R7): owner > LA > host
+    wire [8:0]  la_addr;
+    wire [31:0] la_din;
+    wire [15:0] la_rd;
+    wire        h_dmem_go = h_dmem && !(ex_ld || ex_st) && !la_we;
     wire        any_run  = |running;
     // host mailbox access waits for a cycle with no SEND/RECV in RD and no RECV in EX
     wire        mb_busy  = (rd_valid && op_rd == OP_SYS && (sub_rd == SYS_SEND || sub_rd == SYS_RECV)) ||
@@ -605,11 +610,12 @@ module pe_core #(
     assign imem_bm   = h_addr[0] ? 32'hFFFF_0000 : 32'h0000_FFFF;
 
     wire        core_dm  = ex_ld || ex_st;
-    assign dmem_men  = core_dm || h_dmem_go;
-    assign dmem_wen  = core_dm ? ex_st : (h_cmd == D_DMEM_WR);
-    assign dmem_addr = core_dm ? ea[9:1] : h_addr[9:1];
-    assign dmem_din  = core_dm ? {ex_b, ex_b} : {h_wdata, h_wdata};
-    assign dmem_bm   = (core_dm ? ea[0] : h_addr[0]) ? 32'hFFFF_0000 : 32'h0000_FFFF;
+    assign dmem_men  = core_dm || la_we || h_dmem_go;
+    assign dmem_wen  = core_dm ? ex_st : la_we ? 1'b1 : (h_cmd == D_DMEM_WR);
+    assign dmem_addr = core_dm ? ea[9:1] : la_we ? la_addr : h_addr[9:1];
+    assign dmem_din  = core_dm ? {ex_b, ex_b} : la_we ? la_din : {h_wdata, h_wdata};
+    assign dmem_bm   = (!core_dm && la_we) ? 32'hFFFF_FFFF :
+                       (core_dm ? ea[0] : h_addr[0]) ? 32'hFFFF_0000 : 32'h0000_FFFF;
 
     // ------------------------------------------------------------------
     // Sequential logic
@@ -934,6 +940,20 @@ module pe_core #(
             .sn_tx_v(sn_tx_v), .sn_tx_b(sn_tx_b), .sn_rx_v(sn_rx_v), .sn_rx_b(sn_rx_b),
             .ra(csr_a[2:0]), .rd(crc_rdv[gc]), .busy_next(crc_busy[gc]));
     end endgenerate
+
+    // ------------------------------------------------------------------
+    // Logic analyzer (docs/la.md): any thread or the host, no owner (it never delays a thread)
+    // ------------------------------------------------------------------
+    wire la_t_w = csr_ex && ex_insn[11] && ex_insn[7:3] == 5'b01100;
+    wire la_h_w = h_csr_wr && h_addr[7:3] == 5'b01100;
+    pe_la u_la (
+        .clk(clk), .rst(rst), .time16(time_r[15:0]), .pins(pins_in),
+        .we(la_t_w || la_h_w), .wa(la_t_w ? ex_insn[2:0] : h_addr[2:0]), .wd(la_t_w ? ex_a : h_wdata),
+        .ra(csr_a[2:0]), .rd(la_rd),
+        .trig_v(ex_sys && sub_ex == SYS_TRIG), .trig_tag(ex_insn[7:0]), .trig_thr(ex_thread),
+        .arm_v(ex_valid && op_ex == OP_PCTL && ex_insn[11:8] == PCTL_LA_ARM),
+        .stop_v(ex_valid && op_ex == OP_PCTL && ex_insn[11:8] == PCTL_LA_STOP),
+        .mem_free(!core_dm), .mem_we(la_we), .mem_addr(la_addr), .mem_din(la_din));
 
     // pin mux: pin j shows its owner's value (the ports hand over pin-space vectors)
     integer pj;
