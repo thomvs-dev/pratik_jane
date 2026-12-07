@@ -2,10 +2,13 @@
 // MEM_KIND: 0 = behavioural model (simulation, FPGA block RAM)
 //           1 = IHP macro RM_IHPSG13_1P_512x32_c2_bm_bist (A_DLY tied 1, BIST off)
 //           2 = latch fallback (G1 no-go path; not written yet)
+//           3 = FPGA block RAM (byte write enables; the core only writes whole halfwords),
+//               initialised from INIT_FILE (seeded random data per build, fpga/README.md)
 // DOUT holds its value when there is no read, like the macro.
 `default_nettype none
 module sram_wrap #(
-    parameter MEM_KIND = 0
+    parameter MEM_KIND = 0,
+    parameter INIT_FILE = ""
 ) (
     input  wire        clk,
     input  wire        men,
@@ -22,6 +25,18 @@ module sram_wrap #(
                 .A_DIN(din), .A_DLY(1'b1), .A_DOUT(dout), .A_BM(bm),
                 .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0), .A_BIST_WEN(1'b0),
                 .A_BIST_REN(1'b0), .A_BIST_ADDR(9'd0), .A_BIST_DIN(32'd0), .A_BIST_BM(32'd0));
+        end else if (MEM_KIND == 3) begin : g_fpga
+            (* ram_style = "block" *) reg [31:0] mem [0:511];
+            reg [31:0] q;
+            integer b;
+            initial if (INIT_FILE != "") $readmemh(INIT_FILE, mem);
+            always @(posedge clk) begin
+                if (men && wen) begin
+                    for (b = 0; b < 4; b = b + 1)
+                        if (bm[8 * b]) mem[addr][8 * b +: 8] <= din[8 * b +: 8];
+                end else if (men) q <= mem[addr];
+            end
+            assign dout = q;
         end else begin : g_behav
             reg [31:0] mem [0:511];
             reg [31:0] q;
