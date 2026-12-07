@@ -41,7 +41,7 @@ module tt_um_thomvs_pe #(
 
     // input space I0-I15 (docs/ports.md) through a 2-flop synchroniser
     reg  [15:0] pin_s1, pins_in;
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) begin pin_s1 <= 16'd0; pins_in <= 16'd0; end
         else begin pin_s1 <= {ui_in[7:5], ui_in[4:0], uio_in}; pins_in <= pin_s1; end
     end
@@ -67,7 +67,7 @@ module tt_um_thomvs_pe #(
     // every pad output comes straight from a flop (design rule 4)
     reg        miso_q, attn_q;
     reg [13:0] pout_q, poe_q;
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) begin miso_q <= 1'b0; attn_q <= 1'b0; pout_q <= 14'd0; poe_q <= 14'd0; end
         else begin miso_q <= miso; attn_q <= attn; pout_q <= pins_out; poe_q <= pins_oe; end
     end

@@ -21,7 +21,7 @@ module pe_core #(
     parameter HOST_TIMEOUT = 256        // SC-9
 ) (
     input  wire        clk,
-    input  wire        rst,             // synchronous active-high, from rst_sync
+    input  wire        rst,             // active-high, async assert / sync release (rst_sync)
 
     // IMEM (512 x 32, one-cycle synchronous read)
     output wire        imem_men,
@@ -84,7 +84,9 @@ module pe_core #(
     // Global state
     // ------------------------------------------------------------------
     reg [31:0] time_r;
-    always @(posedge clk) time_r <= rst ? 32'd0 : time_r + 32'd1;
+    always @(posedge clk or posedge rst)
+        if (rst) time_r <= 32'd0;
+        else     time_r <= time_r + 32'd1;
 
     reg  [3:0]  running, step_pend, blocked, illegal, run_refused;
     reg  [2:0]  blk_reason [0:3];
@@ -232,8 +234,6 @@ module pe_core #(
     wire [15:0] p_csr [0:3];
     wire [15:0] p_oval [0:3];
     wire [15:0] p_ooe [0:3];
-    wire [3:0]  p_obase [0:3];
-    wire [4:0]  p_ocnt [0:3];
     wire        pctl_start_rd = op_rd == OP_PCTL && rd_insn[11:10] == 2'b00 && rd_insn[9:8] != 2'b11;
     wire        pctl_timed_rd = pctl_start_rd && rd_insn[5] && p_start_t[rd_thread];
     wire        pins_timed_rd = op_rd == OP_PINS && rd_insn[9] && rd_insn[11:10] != PINS_INP;
@@ -558,7 +558,7 @@ module pe_core #(
     // ------------------------------------------------------------------
     wire rd_go = rd_valid && !blk;      // instruction continues to EX
 
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) begin
             if_valid <= 1'b0; rd_valid <= 1'b0; ex_valid <= 1'b0; wb_we <= 1'b0; wb_load <= 1'b0;
             if_hit <= 1'b0; if_borrowed <= 1'b0; if_step <= 1'b0; if_thread <= 2'd0; if_slot <= 3'd0; if_pc <= 10'd0;
@@ -776,7 +776,7 @@ module pe_core #(
     // Event flags: set wins over clear (SC-10)
     // ------------------------------------------------------------------
     integer ie;
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) evf <= 8'd0;
         else for (ie = 0; ie < 8; ie = ie + 1) begin
             if (sev && ex_insn[2:0] == ie[2:0]) evf[ie] <= 1'b1;
@@ -808,22 +808,18 @@ module pe_core #(
             .pull_d(p_pull[gp]), .inwin(p_inwin[gp]), .pts_o(p_pts[gp]), .csr_rd(p_csr[gp]),
             .tx_full(p_txfull[gp]), .rx_empty(p_rxempty[gp]), .busy_o(p_busy[gp]),
             .pend_v_o(p_pend[gp]), .pend_start_o(p_pstart[gp]), .start_at_t(p_start_t[gp]),
-            .out_val(p_oval[gp]), .out_oe(p_ooe[gp]), .out_base(p_obase[gp]), .out_cnt(p_ocnt[gp]));
+            .pin_val(p_oval[gp]), .pin_oe(p_ooe[gp]));
     end endgenerate
 
-    // pin mux: pin j drives its owner's window bit (j - base) mod 16 when inside the window
+    // pin mux: pin j shows its owner's value (the ports hand over pin-space vectors)
     integer pj;
     reg [1:0] own;
-    reg [3:0] wb;
     always @(*) begin
-        pins_out = 14'd0; pins_oe = 14'd0; own = 2'd0; wb = 4'd0;
+        pins_out = 14'd0; pins_oe = 14'd0; own = 2'd0;
         for (pj = 0; pj < 14; pj = pj + 1) begin
             own = pinown[2*pj +: 2];
-            wb  = pj[3:0] - p_obase[own];
-            if ({1'b0, wb} < p_ocnt[own]) begin
-                pins_out[pj] = p_oval[own][wb];
-                pins_oe[pj]  = p_ooe[own][wb];
-            end
+            pins_out[pj] = p_oval[own][pj];
+            pins_oe[pj]  = p_ooe[own][pj];
         end
     end
 

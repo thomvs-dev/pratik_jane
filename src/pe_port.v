@@ -45,11 +45,10 @@ module pe_port (
     output wire        pend_start_o,
     output wire        start_at_t,  // PSTART source is "at T"
 
-    // to the pin mux (window-relative)
-    output wire [15:0] out_val,
-    output wire [15:0] out_oe,
-    output wire [3:0]  out_base,
-    output wire [4:0]  out_cnt
+    // to the pin mux, already in output-pin space: bit j is this port's value for pin Oj
+    // (window bit (j - base) mod 16), 0 outside the window
+    output wire [15:0] pin_val,
+    output wire [15:0] pin_oe
 );
 `include "pe_isa.vh"
 
@@ -123,10 +122,14 @@ module pe_port (
     end
     wire [15:0] kmask = (16'd1 << kk) - 16'd1;
     wire [15:0] shpins = tx_act ? {8'd0, tgrp} : (idle ? kmask : 16'd0);
-    assign out_val = shiftm ? ((gout & ~kmask) | (shpins & kmask)) : gout;
-    assign out_oe  = goe;
-    assign out_base = poutwin[3:0];
-    assign out_cnt  = (poutwin[8:4] > 5'd16) ? 5'd16 : poutwin[8:4];
+    wire [15:0] out_val = shiftm ? ((gout & ~kmask) | (shpins & kmask)) : gout;
+    wire [3:0]  out_base = poutwin[3:0];
+    wire [15:0] out_mask = (poutwin[8:4] >= 5'd16) ? 16'hFFFF : ((16'd1 << poutwin[8:4]) - 16'd1);
+    // rotate left by base: pin j gets window bit (j - base) mod 16
+    wire [31:0] val_dbl = {16'd0, out_val & out_mask} << out_base;
+    wire [31:0] oe_dbl  = {16'd0, goe & out_mask} << out_base;
+    assign pin_val = val_dbl[15:0] | val_dbl[31:16];
+    assign pin_oe  = oe_dbl[15:0] | oe_dbl[31:16];
 
     // shift helpers
     wire [15:0] tsr_sh = lsb ? (tsr >> kk) : (tsr << kk);
@@ -193,7 +196,7 @@ module pe_port (
                     csr_wa == 4'h4 || csr_wa == 4'h6 || csr_wa == 4'h7);
 
     integer i;
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) begin
             pmode <= 16'd0; pdiv <= 16'd1; pfrac <= 4'd0; poutwin <= 9'd0; pinwin <= 9'd0;
             pcount <= 5'd0; pstart <= 16'd0; pt <= 16'd0; gout <= 16'd0; goe <= 16'd0; pts <= 16'd0;

@@ -45,7 +45,7 @@ module host_spi (
     // ---------------- synchronisers and edge detection ----------------
     reg [2:0] sck_s, cs_s;
     reg [1:0] mosi_s;
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) begin sck_s <= 3'b000; cs_s <= 3'b111; mosi_s <= 2'b00; end
         else begin
             sck_s  <= {sck_s[1:0], sck_in};
@@ -114,7 +114,7 @@ module host_spi (
 
     wire tx_load = sck_f && bitc == 3'd0;      // first falling edge after a byte boundary
 
-    always @(posedge clk) begin
+    always @(posedge clk or posedge rst) begin
         if (rst) begin
             bitc <= 3'd0; rx_sr <= 8'd0; tx_sr <= 8'd0; idx <= 5'd0; rx_stb <= 1'b0; rx_byte <= 8'd0;
             cmd <= 8'd0; arg1 <= 8'd0; arg2 <= 8'd0; dhi <= 8'd0; maddr <= 10'd0; rbuf <= 32'd0; rerr <= 1'b0;
