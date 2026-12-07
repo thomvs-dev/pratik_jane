@@ -158,6 +158,8 @@ csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
   ODEN:       {addr: 0x72, access: RW,  reset: 0}   # R4: open drain on uio O0-O7
   FILT:       {addr: 0x73, access: RW,  reset: 0}   # R4: majority-3 filter on I0-I15
   HOWN:       {addr: 0x74, access: RW,  reset: 0}   # R6: helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU
+  ROMSEL:     {addr: 0x75, access: HOST, reset: 1}  # R5: [0] fetch PC 0-31 from the boot ROM (docs/bootrom.md)
+  ATTN_EN:    {addr: 0x76, access: RW,  reset: 0}   # R5: ATTN pin sources [0] EVF7 [1] LA done [2] ILLEGAL/OWNERR (docs/bootrom.md)
   # CRC units (R6, docs/crc.md): A at 0x40-0x47 (16-bit), B at 0x48-0x4F (32-bit)
   CRCA_CFG:     {addr: 0x40, access: RW, reset: 0}
   CRCA_POLY_LO: {addr: 0x41, access: RW, reset: 0}

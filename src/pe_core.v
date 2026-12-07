@@ -71,6 +71,7 @@ module pe_core #(
 `endif
 );
 `include "pe_isa.vh"
+`include "pe_bootrom.vh"
 
     // host bus commands
     localparam [3:0] D_IMEM_WR = 4'd1, D_IMEM_RD = 4'd2, D_DMEM_WR = 4'd3, D_DMEM_RD = 4'd4,
@@ -108,10 +109,13 @@ module pe_core #(
     reg  [15:0] pf1, pf2;                      // pins_in of the last two cycles
     reg  [5:0]  hown;                          // helper owners: CRC A, CRC B, LCU (R6, SC-2)
     reg  [3:0]  ownerr;                        // TSTAT[1]: helper access by a non-owner
+    reg         romsel;                        // R5: PC 0-31 fetch from the boot ROM (docs/bootrom.md)
+    reg  [2:0]  attn_en;                       // R5: ATTN pin sources
     wire [15:0] pins_f = (filt & ((pins_in & pf1) | (pins_in & pf2) | (pf1 & pf2))) | (~filt & pins_in);
 
     assign running_o = running;
-    assign attn = 1'b0;                        // ATTN sources arrive with the debug unit (R4)
+    wire   la_done;
+    assign attn = |(attn_en & {|(illegal | ownerr), la_done, evf[7]});   // docs/bootrom.md "ATTN"
 
     // ------------------------------------------------------------------
     // Table validity (v3 2.2), computed from the committed table
@@ -342,10 +346,12 @@ module pe_core #(
     reg [3:0]  fvalid;
 
     wire [9:0] fa = (rd_valid && rd_thread == n_thread) ? rd_npc : pc[n_thread];
-    wire       fhit = fvalid[n_thread] && ftag[n_thread] == fa[9:1];
-    wire       f_req = n_valid && !fhit;
+    wire       rom_n = romsel && fa[9:5] == 5'd0;          // boot ROM: no IMEM access
+    wire       fhit = fvalid[n_thread] && ftag[n_thread] == fa[9:1] && !rom_n;
+    wire       f_req = n_valid && !fhit && !rom_n;
+    reg        if_rom;
 
-    wire [31:0] if_word = if_hit ? fbuf[if_thread] : imem_dout;
+    wire [31:0] if_word = if_rom ? rom_word(if_pc[4:1]) : if_hit ? fbuf[if_thread] : imem_dout;
     wire [15:0] if_insn = if_pc[0] ? if_word[31:16] : if_word[15:0];
 
     // predecode register addresses in IF (keeps decode off the RD critical path)
@@ -574,6 +580,8 @@ module pe_core #(
             CSR_ODEN:       csr_rd = {8'd0, oden};
             CSR_FILT:       csr_rd = filt;
             CSR_HOWN:       csr_rd = {10'd0, hown};
+            CSR_ROMSEL:     csr_rd = {15'd0, romsel};
+            CSR_ATTN_EN:    csr_rd = {13'd0, attn_en};
             default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] :
                                      (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] :
                                      (csr_a[7:2] == 6'b010100 && !(csr_ex && hown[5:4] != ex_thread)) ? l_rd :
@@ -625,7 +633,7 @@ module pe_core #(
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             if_valid <= 1'b0; rd_valid <= 1'b0; ex_valid <= 1'b0; wb_we <= 1'b0; wb_load <= 1'b0;
-            if_hit <= 1'b0; if_borrowed <= 1'b0; if_step <= 1'b0; if_thread <= 2'd0; if_slot <= 3'd0; if_pc <= 10'd0;
+            if_hit <= 1'b0; if_rom <= 1'b0; romsel <= CSR_ROMSEL_RST[0]; attn_en <= 3'd0; if_borrowed <= 1'b0; if_step <= 1'b0; if_thread <= 2'd0; if_slot <= 3'd0; if_pc <= 10'd0;
             rd_thread <= 2'd0; rd_slot <= 3'd0; rd_ra <= 3'd0; rd_rb <= 3'd0; rd_pc <= 10'd0; rd_insn <= 16'd0;
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
@@ -655,8 +663,9 @@ module pe_core #(
             if_step     <= n_step;
             if_pc       <= fa;
             if_hit      <= fhit;
+            if_rom      <= rom_n;
             if (n_step) step_pend[n_thread] <= 1'b0;
-            if (if_valid && !if_hit) begin
+            if (if_valid && !if_hit && !if_rom) begin
                 fbuf[if_thread]   <= imem_dout;
                 ftag[if_thread]   <= if_pc[9:1];
                 fvalid[if_thread] <= 1'b1;
@@ -706,6 +715,7 @@ module pe_core #(
             if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[1])
                 ownerr[ex_thread] <= 1'b0;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_HOWN) hown <= ex_a[5:0];
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ATTN_EN) attn_en <= ex_a[2:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ODEN) oden <= ex_a[7:0];
@@ -755,6 +765,7 @@ module pe_core #(
                         if (h_addr[7:0] == CSR_ODEN) oden <= h_wdata[7:0];
                         if (h_addr[7:0] == CSR_FILT) filt <= h_wdata;
                         if (h_addr[7:0] == CSR_HOWN) hown <= h_wdata[5:0];
+                        if (h_addr[7:0] == CSR_ATTN_EN) attn_en <= h_wdata[2:0];
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
                             if (any_run) begin
                                 sched_err_run <= 1'b1;               // SC-11
@@ -770,6 +781,9 @@ module pe_core #(
                                     default:        begin tab[41:36] <= h_wdata[5:0]; tab[47:42] <= h_wdata[13:8]; end
                                 endcase
                             end
+                        end else if (h_addr[7:0] == CSR_ROMSEL) begin
+                            if (any_run) h_err <= 1'b1;              // like the slot table (SC-11)
+                            else begin romsel <= h_wdata[0]; fvalid <= 4'd0; end
                         end else if (h_addr[7:0] == CSR_TSTAT) begin
                             if (h_wdata[0]) illegal[h_thread] <= 1'b0;
                             if (h_wdata[1]) ownerr[h_thread] <= 1'b0;
@@ -953,7 +967,7 @@ module pe_core #(
         .trig_v(ex_sys && sub_ex == SYS_TRIG), .trig_tag(ex_insn[7:0]), .trig_thr(ex_thread),
         .arm_v(ex_valid && op_ex == OP_PCTL && ex_insn[11:8] == PCTL_LA_ARM),
         .stop_v(ex_valid && op_ex == OP_PCTL && ex_insn[11:8] == PCTL_LA_STOP),
-        .mem_free(!core_dm), .mem_we(la_we), .mem_addr(la_addr), .mem_din(la_din));
+        .mem_free(!core_dm), .mem_we(la_we), .mem_addr(la_addr), .mem_din(la_din), .done(la_done));
 
     // pin mux: pin j shows its owner's value (the ports hand over pin-space vectors)
     integer pj;

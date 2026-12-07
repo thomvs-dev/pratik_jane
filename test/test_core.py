@@ -33,7 +33,7 @@ CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
 CRC_CSRS = [0x40, 0x41, 0x42, 0x43, 0x44, 0x48, 0x49, 0x4A, 0x4B, 0x4C]
-LA_CSRS = list(range(0x60, 0x68)) + [0x68]
+LA_CSRS = list(range(0x60, 0x68)) + [0x68, 0x75, 0x76]   # + ROMSEL, ATTN_EN
 PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
 
 
@@ -72,7 +72,7 @@ class Bench:
         self.pin_trace = []
         self.outs = {}            # cycle -> pins_out (for loopback stimulus)
 
-    async def start(self, clock=True):
+    async def start(self, clock=True, rom=False):
         d = self.dut
         if clock:                      # cocotb stops the clock at the end of each test
             Clock(d.clk, 10, unit="ns").start()
@@ -88,6 +88,8 @@ class Bench:
         cocotb.start_soon(self.monitor())
         if self.pins:
             cocotb.start_soon(self.drive_pins())
+        if not rom:
+            await self.op(D_CSR_WR, addr=K.CSR_ROMSEL, wdata=0)  # fetch PC 0-31 from IMEM, not the boot ROM
 
     async def drive_pins(self):
         d = self.dut
@@ -432,7 +434,7 @@ async def lockstep_case(bench, rng, use_table, log):
         imem[base] = assemble(f"djnz r{rng.randrange(1, 7)}, {base}", base=base).get(base, imem[base])
     dmem = [rng.getrandbits(16) for _ in range(1024)]
     regs = [[rng.getrandbits(16) if rng.random() < 0.7 else rng.randrange(4) for _ in range(8)] for _ in range(4)]
-    model = Model()
+    model = Model(romsel=False)
     model.imem, model.dmem = list(imem), list(dmem)
     model.regs = [list(r) for r in regs]
     model.idx0 = 1
@@ -474,7 +476,7 @@ async def port_lockstep_case(bench, rng, log):
         for a, w in prog.items():
             imem[a] = w
         pcs.append(base)
-    model = Model()
+    model = Model(romsel=False)
     model.imem = list(imem)
     model.idx0 = 1
     mouts = {}
@@ -537,7 +539,7 @@ async def run_prog(dut, src_per_thread, cycles=400, table=None, regs=None):
         pcs.append(base)
         for a, w in assemble(src, base=base).items():
             imem[a] = w
-    model = Model()
+    model = Model(romsel=False)
     model.imem = list(imem)
     model.idx0 = 1
     await b.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
@@ -706,6 +708,48 @@ async def test_sched_csrs_and_errors(dut):
 
 
 @cocotb.test()
+async def test_bootrom_lockstep(dut):
+    """R5 boot ROM in lockstep: ROMSEL = 1 from reset, IMEM all zero. T0 sends "PE\\n" on O0,
+    which is looped back to I8, T1 receives the frames and T0 echoes them. The retire trace
+    proves the RTL ROM holds fw/bootrom.s; the pin wave is decoded independently."""
+    outs = {}
+    b = Bench(dut, pins=lambda n: (outs.get(n - 2, 0) & 1) << 8)
+    b.outs = outs
+    await b.start(rom=True)
+    model = Model()
+    model.idx0 = 1
+    mouts = {}
+    model.pins_in = lambda n: (mouts.get(n - 2, 0) & 1) << 8
+    model.pin_hook = mouts
+    await b.load([0] * 1024, [0] * 1024, [[0] * 8 for _ in range(4)])   # defined readback values
+    for t in range(2):
+        await b.op(D_REG_WR, thread=t, addr=6, wdata=8)
+        model.regs[t][6] = 8
+    await b.op(D_REG_WR, thread=1, addr=8, wdata=22)
+    model.pc[1] = 22
+    await b.run(0x3)
+    await b.wait(2500)
+    await b.halt(0xF)
+    await b.wait(8)
+    st = await b.readback()
+    replay(model, b.events, await b.now(), st)
+    compare(model, st, b.trace, dut._log)
+    compare_pins(model, b.pin_trace)
+    assert (await b.op(D_CSR_RD, addr=K.CSR_ROMSEL))[0] == 1
+    # decode O0 as 8N1 at 8 cycles per bit (idle high once SETOE ran)
+    wave = [o & 1 for _, o, _ in b.pin_trace]
+    got, i = [], 0
+    while i < len(wave) - 80:
+        if wave[i] == 1 and wave[i + 1] == 0:
+            c = i + 1 + 4
+            got.append(sum(wave[c + 8 * (k + 1)] << k for k in range(8)))
+            i = c + 8 * 9
+        else:
+            i += 1
+    assert got[:6] == list(b"PE\nPE\n"), got
+
+
+@cocotb.test()
 async def test_borrowing(dut):
     """T-SCHED / F29 shape: borrow guard rules 2 and 3, borrowed cycles only from halted owners."""
     spin = "x: addi r1, r1, 1\n jmp x"
@@ -730,7 +774,7 @@ async def test_borrowing(dut):
             for a, w in assemble(spin, base=t * 256).items():
                 imem[a] = w
         await b.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
-        model = Model()
+        model = Model(romsel=False)
         model.imem, model.idx0 = list(imem), 1
         for t in range(4):
             await b.op(D_REG_WR, thread=t, addr=8, wdata=t * 256)

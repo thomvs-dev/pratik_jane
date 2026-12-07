@@ -68,6 +68,8 @@ change them here first, then in the RTL and the model.
 | 0x40 to 0x4F | CRC A and B | [crc.md](crc.md); owner only |
 | 0x50 to 0x53 | LCU_CFG, LCU_SBITS, LCU_TPIDL, LCU_STAT | [lcu.md](lcu.md); owner only |
 | 0x60 to 0x67 | LA_CFG, LA_MASK, LA_BASE, LA_POST, LA_CTRL, LA_PTR, LA_TIDX, LA_TTIME | [la.md](la.md); any thread and the host |
+| 0x75 | ROMSEL | [0] boot ROM at PC 0-31, reset 1; host-only write while all threads halted ([bootrom.md](bootrom.md)) |
+| 0x76 | ATTN_EN | ATTN pin sources: [0] EVF7, [1] LA done, [2] ILLEGAL/OWNERR ([bootrom.md](bootrom.md)) |
 | 0x70 to 0x74 | PINOWN_LO/HI, ODEN, FILT, HOWN | global pin and helper ownership |
 | other | | read 0, writes ignored |
 
