@@ -28,6 +28,7 @@ import pe_consts as K
 from pe_port import Port
 from pe_crc import Crc
 from pe_lcu import Lcu
+from pe_la import La
 
 M16 = 0xFFFF
 
@@ -94,6 +95,8 @@ class Model:
     _crc_ops: list = field(default_factory=lambda: [None, None])
     lcu: Lcu = field(default_factory=Lcu)
     _lcu_w: list = field(default_factory=list)
+    la: La = field(default_factory=La)          # R7 logic analyzer (docs/la.md)
+    _la_hw: list = field(default_factory=list)  # host LA CSR writes of the current cycle
 
     # ------------------------------------------------------------ scheduler
     def entry(self, n):
@@ -170,6 +173,16 @@ class Model:
         wait_cmd = [None] * 4
         self._crc_ops = [dict(writes=[], clr=False, feed=None, host=False) for _ in range(2)]
         ownerr_set = None
+        la_w, la_trig, la_arm, la_stop = list(self._la_hw), None, False, False
+        self._la_hw = []
+
+        # ---- LA DMEM write in a cycle no thread uses (owner > LA > host). Applied before the
+        # RD phase, whose loads and stores are the hardware's EX accesses of cycle n+1.
+        exop = self.ex_stage[1] >> 12 if self.ex_stage else None
+        law = self.la.drain(exop not in (K.OP_LD, K.OP_ST))
+        if law is not None:
+            a, w = law
+            self.dmem[2 * a], self.dmem[2 * a + 1] = w & M16, w >> 16
 
         # ---- EX phase: instruction issued in n-2
         if self.ex_stage:
@@ -184,8 +197,16 @@ class Model:
                     self.regs[t][insn & 7] = n & M16
                 elif sub == K.SYS_RECV and ex.get("recv"):
                     mb_clears.append(t)
+                elif sub == K.SYS_TRIG:
+                    la_trig = (insn & 0xFF, t)
+            elif op == K.OP_PCTL and (insn >> 8 & 15) == K.PCTL_LA_ARM:
+                la_arm = True
+            elif op == K.OP_PCTL and (insn >> 8 & 15) == K.PCTL_LA_STOP:
+                la_stop = True
             elif op == K.OP_CSR and not insn >> 11 & 1:
                 self.regs[t][insn >> 8 & 7] = self.csr_read(insn & 0xFF, t, thread_access=True)
+            if op == K.OP_CSR and insn >> 11 & 1 and (insn & 0xF8) == 0x60:   # LA CSRs (docs/la.md)
+                la_w.append((insn & 7, self.regs[t][insn >> 8 & 7]))
             if op == K.OP_CSR and (insn & 0xFC) == 0x50:          # LCU CSRs (docs/lcu.md)
                 if (self.hown >> 4 & 3) != t:
                     ownerr_set = t
@@ -239,6 +260,7 @@ class Model:
         for off, v in self._lcu_w:
             self.lcu.csr_write(off, v)
         self._lcu_w = []
+        self.la.end_cycle(n, raw, la_w, la_trig, la_arm, la_stop)
         tx_ev = [p.sn_tx for p in self.ports]
         rx_ev = [p.sn_rx for p in self.ports]
         for u, c in enumerate(self.crcs):
@@ -515,6 +537,8 @@ class Model:
                 return 0
             lp = self.ports[self.lcu.port]
             return self.lcu.csr_read(a & 3, lp, lp.inwin(self._pins()))
+        if a & 0xF8 == 0x60:
+            return self.la.csr_read(a & 7)
         return {
             K.CSR_TID: t,
             K.CSR_TSTAT: self.ownerr[t] << 1 | self.illegal[t],
@@ -641,6 +665,10 @@ class Model:
             self.filt = v
         elif a == K.CSR_HOWN:
             self.hown = v & 0x3F
+        elif a & 0xF8 == 0x60:
+            # the RTL applies it at the end of the cycle it acknowledged: replay calls this
+            # before that cycle runs (event time = ack cycle - 1)
+            self._la_hw.append((a & 7, v))
         elif a & 0xFC == 0x50:
             self.lcu._syncset = False
             self.lcu.csr_write(a & 3, v)

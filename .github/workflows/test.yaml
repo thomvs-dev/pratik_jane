@@ -29,7 +29,7 @@ jobs:
         run: |
           cd src
           verilator --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME -I. \
-            --top-module tt_um_thomvs_pe tt_um_thomvs_pe.v pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
+            --top-module tt_um_thomvs_pe tt_um_thomvs_pe.v pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
 
       - name: Core tests (directed + lockstep against the model)
         run: |
