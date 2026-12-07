@@ -56,3 +56,15 @@ PDK version changes.
   async-reset flops (no tie cell + reset gating per flop), pin-space pin mux (ports rotate their
   own window), GRT_ADJUSTMENT 0.1, and two trims Thomas approved on 2026-12-07: FIFOs 2 x 16 and
   output window base on 4-pin boundaries. yosys (slow lib, flat): 364k -> 320k um2.
+
+## 2026-12-07: R4 port modes
+
+- SYNC_MASTER / SYNC_SLAVE, EDGE_TS, WAIT (edge watcher armed by the first evaluation, level,
+  PAT, TO, TS), PCLKPIN/PMATCH/PMASK, ODEN, FILT. Contract: docs/ports.md "R4 additions".
+- Tests: test_r4.py (SPI modes 0-3 against a divider/clock oracle with loopback, quad, slave vs
+  master full duplex, EDGE_TS, WAIT, open drain, filter); test.py test_spi / test_i2c run
+  firmware against independent bus models (cocotbext-spi/i2c could not be installed here).
+- Random lockstep caught 7 of 8 seeded R4 mutations; the survivor (watcher not cleared when
+  the thread stops running) needs a host-halt test.
+- Area (yosys, slow lib, flat): 320k -> 353k um2 (+33k for R4). Routing is parked until the
+  end (Thomas 2026-12-07).
