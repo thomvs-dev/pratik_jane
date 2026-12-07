@@ -20,6 +20,7 @@ def clamp_n(v):
 
 class Port:
     CFG = {0x0, 0x1, 0x2, 0x3, 0x4, 0x6, 0x7}
+    DEPTH = 2                                   # TX and RX FIFO words
 
     def __init__(self):
         self.pmode = 0
@@ -73,7 +74,7 @@ class Port:
         return self.tx or self.rx or self.wait_edge
 
     def status(self):
-        return dict(tx_full=len(self.txf) == 4, rx_empty=not self.rxf, busy=self.busy,
+        return dict(tx_full=len(self.txf) == self.DEPTH, rx_empty=not self.rxf, busy=self.busy,
                     pend=self.pend is not None,
                     pend_start=self.pend is not None and self.pend["kind"] == "start",
                     start_at_t=(self.pstart & 3) == 1)
@@ -173,7 +174,7 @@ class Port:
                     frame_left = self.frame == 0 or self.words < self.frame
                     if self.rx:
                         word = (self.rsr >> (16 - self.n)) if self.lsb else self.rsr & ((1 << self.n) - 1)
-                        if rx_len0 == 4:
+                        if rx_len0 == self.DEPTH:
                             self._set('over')
                         else:
                             self.rxf.append(word)
@@ -287,7 +288,7 @@ class Port:
         elif a == 0x2:
             self.pfrac = v & 15
         elif a == 0x3:
-            self.poutwin = v & 0x1FF
+            self.poutwin = v & 0x1FC              # base on a 4-pin boundary
         elif a == 0x4:
             self.pinwin = v & 0x1FF
         elif a == 0x6:

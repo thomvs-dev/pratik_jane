@@ -46,6 +46,8 @@ behave as GPIO, `WAIT` is a NOP and the R4 CSRs read 0.
 ## Windows and pins
 
 - `POUTWIN` = {count[8:4], base[3:0]}, `PINWIN` likewise. Count 0 to 16; count > 16 acts as 16.
+  The output window base is on a 4-pin boundary: POUTWIN[1:0] are not stored and read 0
+  (area trim, Thomas 2026-12-07). The input window base is any value 0-15.
 - Output pin `j` (O0-O13) is in port p's output window when `(j - base) mod 16 < count`; it
   then carries window bit `(j - base) mod 16`.
 - Output space: O0-O7 = `uio[0:7]`, O8-O13 = `uo[0:5]`. Input space: I0-I7 = `uio_in[0:7]`,
@@ -126,7 +128,7 @@ resync, `e` (the start-edge cycle) with resync, updated for every word. `GETTS r
 | `SETPT rs` | - | PT = rs |
 | `GETTS rd` | - | rd = PTS |
 
-The FIFOs are 4 x 16. A PUSH in EX and a TX pop by the port in the same cycle both happen, and
+The FIFOs are 2 x 16 (area trim from 4 x 16, Thomas 2026-12-07). A PUSH in EX and a TX pop by the port in the same cycle both happen, and
 likewise PULL and an RX push.
 
 ## CSRs (own port; 0x20-0x2F)
@@ -136,12 +138,12 @@ likewise PULL and an RX push.
 | 0x20 | PMODE | see above |
 | 0x21 | PDIV | 16 bits, reset 1 |
 | 0x22 | PFRAC | bits [3:0] |
-| 0x23 | POUTWIN | {count[8:4], base[3:0]} |
+| 0x23 | POUTWIN | {count[8:4], base[3:2], 2'b00} |
 | 0x24 | PINWIN | {count[8:4], base[3:0]} |
 | 0x26 | PCOUNT | [4:0] reserved in R3 (bits per word come from START), [9:5] F |
 | 0x27 | PSTART | [1:0] start source; [15:4] LCU delay (R6) |
 | 0x2A | PTS | read only |
-| 0x2B | PSTAT | [2:0] TX level, [5:3] RX level, [6] BUSY, [7] PEND, [8] LATE, [9] UNDERFLOW, [10] OVERFLOW, [11] EOP, [12] STUFFERR, [13] TIMEOUT, [14] CFGERR; bits 8-14 sticky, write 1 to clear; set wins over clear |
+| 0x2B | PSTAT | [2:0] TX level (0-2), [5:3] RX level (0-2), [6] BUSY, [7] PEND, [8] LATE, [9] UNDERFLOW, [10] OVERFLOW, [11] EOP, [12] STUFFERR, [13] TIMEOUT, [14] CFGERR; bits 8-14 sticky, write 1 to clear; set wins over clear |
 | 0x2C | POUT | gout |
 | 0x2D | POE | goe |
 | 0x2E | PIN | input window, read only |

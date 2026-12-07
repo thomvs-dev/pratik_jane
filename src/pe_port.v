@@ -74,13 +74,13 @@ module pe_port (
     wire [19:0] per_raw = {pdiv, pfrac};
     wire [19:0] per     = (per_raw < 20'd16) ? 20'd16 : per_raw;
 
-    // ---------------- FIFOs (4 x 16) ----------------
-    reg [15:0] txf [0:3];
-    reg [15:0] rxf [0:3];
-    reg [1:0]  tx_hd, rx_hd;
-    reg [2:0]  txn, rxn;
-    assign tx_full  = (txn == 3'd4);
-    assign rx_empty = (rxn == 3'd0);
+    // ---------------- FIFOs (2 x 16) ----------------
+    reg [15:0] txf [0:1];
+    reg [15:0] rxf [0:1];
+    reg        tx_hd, rx_hd;
+    reg [1:0]  txn, rxn;
+    assign tx_full  = txn[1];
+    assign rx_empty = (rxn == 2'd0);
     assign pull_d   = rxf[rx_hd];
     wire [15:0] tx_head = txf[tx_hd];
 
@@ -201,15 +201,15 @@ module pe_port (
             pmode <= 16'd0; pdiv <= 16'd1; pfrac <= 4'd0; poutwin <= 9'd0; pinwin <= 9'd0;
             pcount <= 5'd0; pstart <= 16'd0; pt <= 16'd0; gout <= 16'd0; goe <= 16'd0; pts <= 16'd0;
             f_late <= 1'b0; f_under <= 1'b0; f_over <= 1'b0; f_cfgerr <= 1'b0;
-            tx_hd <= 2'd0; rx_hd <= 2'd0; txn <= 3'd0; rxn <= 3'd0;
-            for (i = 0; i < 4; i = i + 1) begin txf[i] <= 16'd0; rxf[i] <= 16'd0; end
+            tx_hd <= 1'b0; rx_hd <= 1'b0; txn <= 2'd0; rxn <= 2'd0;
+            for (i = 0; i < 2; i = i + 1) begin txf[i] <= 16'd0; rxf[i] <= 16'd0; end
             h1 <= 8'd0; h2 <= 8'd0;
             tx_act <= 1'b0; rx_act <= 1'b0; rx_wait <= 1'b0;
             acc <= 20'd0; tsr <= 16'd0; rsr <= 16'd0; nbits <= 5'd16; tbits <= 5'd0; wdone <= 5'd0;
             pv <= 1'b0; plate <= 1'b0; pkind <= 2'd0; pact <= 2'd0; pval <= 16'd0; pT <= 16'd0;
         end else begin : seq
             reg       tx_pop, rx_push;
-            reg [2:0] txn_n, rxn_n;
+            reg [1:0] txn_n, rxn_n;
             tx_pop = 1'b0; rx_push = 1'b0;
             h1 <= cur8;
             h2 <= h1;
@@ -238,13 +238,13 @@ module pe_port (
                 wdone <= wdone_nx;
                 // RX side (also the RX half of TXRX): push the word
                 if (rx_act) begin
-                    if (rxn == 3'd4) f_over <= 1'b1;
+                    if (rxn[1]) f_over <= 1'b1;
                     else rx_push = 1'b1;
                     rsr <= 16'd0;
                 end
                 if (tx_act) begin
                     // TX and TXRX: TX rules decide whether the frame continues
-                    if (more_tx && txn != 3'd0) begin
+                    if (more_tx && txn != 2'd0) begin
                         tsr <= tx_load(tx_head, nbits, lsb);
                         tx_pop = 1'b1;
                         pts <= time16 + 16'd1;
@@ -282,7 +282,7 @@ module pe_port (
                     pts <= time16 + 16'd1;
                     if (resync) rx_wait <= 1'b1;
                     else        rx_act  <= 1'b1;
-                end else if (txn == 3'd0) begin               // TX / TXRX, empty FIFO
+                end else if (txn == 2'd0) begin               // TX / TXRX, empty FIFO
                     f_under <= 1'b1;
                 end else begin
                     tsr    <= tx_load(tx_head, st_n, lsb);
@@ -347,7 +347,7 @@ module pe_port (
                         4'h0: pmode   <= csr_wd;
                         4'h1: pdiv    <= csr_wd;
                         4'h2: pfrac   <= csr_wd[3:0];
-                        4'h3: poutwin <= csr_wd[8:0];
+                        4'h3: poutwin <= {csr_wd[8:2], 2'b00};   // base on a 4-pin boundary
                         4'h4: pinwin  <= csr_wd[8:0];
                         4'h6: pcount  <= csr_wd[9:5];
                         4'h7: pstart  <= csr_wd;
@@ -374,29 +374,29 @@ module pe_port (
             end
             // re-apply this cycle's sets so that a set wins over a clear
             if (timed_acc && late) f_late <= 1'b1;
-            if (word_end && rx_act && rxn == 3'd4) f_over <= 1'b1;
-            if (word_end && tx_act && more_tx && txn == 3'd0 && frame != 5'd0) f_under <= 1'b1;
-            if (st_now && !stop && st_act != 2'd1 && txn == 3'd0) f_under <= 1'b1;
+            if (word_end && rx_act && rxn[1]) f_over <= 1'b1;
+            if (word_end && tx_act && more_tx && txn == 2'd0 && frame != 5'd0) f_under <= 1'b1;
+            if (st_now && !stop && st_act != 2'd1 && txn == 2'd0) f_under <= 1'b1;
             if ((pctl_v && pctl_act == PCTL_SETMODE && busy) || (csr_we && cfg_csr && busy)) f_cfgerr <= 1'b1;
 
             // ---------------- FIFO bookkeeping ----------------
             if (pctl_v && pctl_act == PCTL_FLUSH) begin
-                txn <= 3'd0; rxn <= 3'd0; tx_hd <= 2'd0; rx_hd <= 2'd0;
+                txn <= 2'd0; rxn <= 2'd0; tx_hd <= 1'b0; rx_hd <= 1'b0;
             end else begin
                 txn_n = txn;
-                if (tx_pop) begin tx_hd <= tx_hd + 2'd1; txn_n = txn_n - 3'd1; end
-                if (push_v) begin txf[tx_hd + txn[1:0]] <= push_d; txn_n = txn_n + 3'd1; end
+                if (tx_pop) begin tx_hd <= ~tx_hd; txn_n = txn_n - 2'd1; end
+                if (push_v) begin txf[tx_hd ^ txn[0]] <= push_d; txn_n = txn_n + 2'd1; end
                 txn <= txn_n;
                 rxn_n = rxn;
-                if (pull_v) begin rx_hd <= rx_hd + 2'd1; rxn_n = rxn_n - 3'd1; end
-                if (rx_push) begin rxf[rx_hd + rxn[1:0]] <= rx_word; rxn_n = rxn_n + 3'd1; end
+                if (pull_v) begin rx_hd <= ~rx_hd; rxn_n = rxn_n - 2'd1; end
+                if (rx_push) begin rxf[rx_hd ^ rxn[0]] <= rx_word; rxn_n = rxn_n + 2'd1; end
                 rxn <= rxn_n;
             end
         end
     end
 
     assign pts_o = pts;
-    wire [15:0] pstat = {1'b0, f_cfgerr, 3'b000, f_over, f_under, f_late, pv, busy, rxn, txn};
+    wire [15:0] pstat = {1'b0, f_cfgerr, 3'b000, f_over, f_under, f_late, pv, busy, 1'b0, rxn, 1'b0, txn};
 
     always @(*) begin
         case (csr_ra)

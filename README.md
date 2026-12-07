@@ -170,7 +170,7 @@ A global 32-bit `TIME` counter counts core cycles. Ports compare against `TIME[1
 | `PTS` (read-only) | Last timestamp: start edge, EOP, `WAIT TS`, every transfer. |
 | `PSTAT` | FIFO levels, BUSY, LATE, UNDERFLOW, OVERFLOW, EOP, STUFFERR, TIMEOUT. Sticky, write-1-to-clear. |
 
-Each port has 16-bit TX and RX shift registers, 4-deep x 16 TX and RX FIFOs, a 20-bit phase accumulator, a pending timed-op slot and a timestamp register.
+Each port has 16-bit TX and RX shift registers, 2-deep x 16 TX and RX FIFOs, a 20-bit phase accumulator, a pending timed-op slot and a timestamp register.
 
 ## 9. Helpers, events and mailboxes
 

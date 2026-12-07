@@ -119,7 +119,7 @@ async def test_tx_groups_and_msb(dut):
     src = ""
     for i, (lsb, k, n, w) in enumerate(cases):
         pm = K.PM_SHIFT | lsb << 3 | {1: 0, 2: 1, 4: 2, 8: 3}[k] << 4
-        src += lit("r1", 8 << 4 | 3) + "csrw r1, POUTWIN\n"            # pins 3..10
+        src += lit("r1", 8 << 4 | 4) + "csrw r1, POUTWIN\n"            # pins 4..11
         src += lit("r1", pm) + "csrw r1, PMODE\n" + lit("r1", 2) + "csrw r1, PDIV\n"
         src += lit("r2", w) + f"push r2\nstart_tx {n}\n" + WAIT_IDLE.format(i=i)
     src += "halt\n"
@@ -133,9 +133,9 @@ async def test_tx_groups_and_msb(dut):
         for g in range(ticks):
             grp = reg & ((1 << k) - 1) if lsb else reg >> (16 - k)
             for c in (s + 2 * g, s + 2 * g + 1):
-                assert (wave[c] >> 3) & ((1 << k) - 1) == grp, f"lsb={lsb} k={k} group {g}"
+                assert (wave[c] >> 4) & ((1 << k) - 1) == grp, f"lsb={lsb} k={k} group {g}"
             reg = (reg >> k) if lsb else (reg << k) & 0xFFFF
-        assert (wave[s + 2 * ticks] >> 3) & ((1 << k) - 1) == 0, "idle low after the word"
+        assert (wave[s + 2 * ticks] >> 4) & ((1 << k) - 1) == 0, "idle low after the word"
 
 
 @cocotb.test()
@@ -172,12 +172,12 @@ async def test_timed_distances(dut):
 async def test_timed_slot_and_four_threads(dut):
     """T-TIME-04: back-to-back timed ops block until the slot frees, order kept.
     T-TIME-07: four threads, same T, all four pins change in the same cycle."""
-    own = 0x0000 | 1 << 2 | 2 << 4 | 3 << 6           # O0..O3 owned by ports 0..3
+    own = 1 << 8 | 2 << 16 | 3 << 24                  # O0, O4, O8, O12 owned by ports 0..3
     srcs = []
     for t in range(4):
-        s = lit("r1", 1 << 4 | t) + "csrw r1, POUTWIN\n"
+        s = lit("r1", 1 << 4 | 4 * t) + "csrw r1, POUTWIN\n"
         if t == 0:
-            s += lit("r1", own) + "csrw r1, PINOWN_LO\n"
+            s += lit("r1", own & 0xFFFF) + "csrw r1, PINOWN_LO\n" + lit("r1", own >> 16) + "csrw r1, PINOWN_HI\n"
         s += "ldi r3, 8\nadd r3, r7, r3\nldi r4, 16\nadd r4, r7, r4\n"
         s += "setpt r7\nsetp.t 1\n"                    # T = r7 (host-written TIME + 400)
         s += "setpt r3\nsetp.t 0\n"                    # blocks until the first fires
@@ -187,10 +187,10 @@ async def test_timed_slot_and_four_threads(dut):
     wave = {c & 0xFFFF: o for c, o in pin_wave(b).items()}
     T = b.r7
     for t in range(4):
-        assert wave[T] >> t & 1 == 0 and wave[T + 1] >> t & 1 == 1, f"T{t} first edge at T+1"
+        assert wave[T] >> 4 * t & 1 == 0 and wave[T + 1] >> 4 * t & 1 == 1, f"T{t} first edge at T+1"
         # each thread issues every 4th cycle, so the blocked op is accepted by T+4 < T+8
-        assert wave[T + 8] >> t & 1 == 1 and wave[T + 9] >> t & 1 == 0, f"T{t} second edge at T+9"
-        assert wave[T + 16] >> t & 1 == 0 and wave[T + 17] >> t & 1 == 1, f"T{t} third edge at T+17"
+        assert wave[T + 8] >> 4 * t & 1 == 1 and wave[T + 9] >> 4 * t & 1 == 0, f"T{t} second edge at T+9"
+        assert wave[T + 16] >> 4 * t & 1 == 0 and wave[T + 17] >> 4 * t & 1 == 1, f"T{t} third edge at T+17"
     blocked = [r for r in b.trace if r[4] and r[3] >> 12 == K.OP_PINS]
     assert blocked, "the second timed op should have blocked on the full slot"
 
@@ -201,20 +201,21 @@ async def test_fifo_frames_underflow_overflow(dut):
     src = lit("r1", 1 << 4) + "csrw r1, POUTWIN\n" + lit("r1", 1 << 4) + "csrw r1, PINWIN\n"
     src += lit("r1", K.PM_SHIFT | 1 << 3 | 1 << 12 | 1 << 14) + "csrw r1, PMODE\n"
     src += lit("r1", 3 << 5) + "csrw r1, PCOUNT\n"
-    src += lit("r2", 0x00A5) + "push r2\n" + lit("r2", 0x005A) + "push r2\n" + lit("r2", 0x00FF) + "push r2\n"
-    src += "start_tx 8\n" + WAIT_IDLE.format(i=0)
+    # 2-deep FIFO: the third word is pushed while the first is on the wire
+    src += lit("r2", 0x00A5) + "push r2\n" + lit("r2", 0x005A) + "push r2\n" + lit("r3", 0x00FF)
+    src += "start_tx 8\npush r3\n" + WAIT_IDLE.format(i=0)
     src += "csrr r5, PSTAT\nst r5, [r0+0]\n"                 # no underflow expected
     src += lit("r2", 0x0011) + "push r2\nstart_tx 8\n" + WAIT_IDLE.format(i=1)
     src += "csrr r5, PSTAT\nst r5, [r0+1]\nclrflags 255\n"   # underflow after word 1 of 3
     # unlimited frame (F = 0): the FIFO running empty ends the transfer cleanly
     src += "csrw r0, PCOUNT\n" + lit("r2", 0x0033) + "push r2\npush r2\nstart_tx 8\n" + WAIT_IDLE.format(i=3)
     src += "csrr r5, PSTAT\nst r5, [r0+7]\n"
-    # RX, autopush, unlimited frame, no resync: 5 words into a 4-deep FIFO -> overflow
+    # RX, autopush, unlimited frame, no resync: 5 words into a 2-deep FIFO -> overflow
     src += lit("r1", K.PM_SHIFT | 1 << 3 | 1 << 13) + "csrw r1, PMODE\n"
     src += lit("r1", 5 << 5) + "csrw r1, PCOUNT\n"
     src += "start_rx 4\n" + WAIT_IDLE.format(i=2)
     src += "csrr r5, PSTAT\nst r5, [r0+2]\n"
-    for i in range(4):
+    for i in range(2):
         src += f"pull r4\nst r4, [r0+{3 + i}]\n"
     src += "halt\n"
     stim = lambda n: 0x0001 if (n // 4) % 2 else 0x0000        # I0 toggles every 4 cycles
@@ -223,7 +224,7 @@ async def test_fifo_frames_underflow_overflow(dut):
     assert not d[0] >> 9 & 1, "no underflow on a full frame"
     assert d[1] >> 9 & 1, "underflow mid-frame"
     assert not d[7] >> 9 & 1, "F = 0: an empty FIFO ends the frame without underflow"
-    assert d[2] >> 10 & 1 and (d[2] >> 3 & 7) == 4, "overflow, FIFO full"
+    assert d[2] >> 10 & 1 and (d[2] >> 3 & 7) == 2, "overflow, FIFO full"
     wave = pin_wave(b)
     f0 = ex_cycles(b, is_pctl(K.PCTL_START_TX))[0]
     bits = [wave[f0 + 1 + k] & 1 for k in range(24)]
@@ -274,24 +275,24 @@ async def test_gpio_windows_and_ownership(dut):
     input space including the host pins, two ports sharing the pins through PINOWN."""
     own = 0
     for j in range(14):
-        own |= (1 if j >= 7 else 0) << 2 * j        # O7..O13 to port 1
-    s0 = lit("r1", 16 << 4 | 15) + "csrw r1, POUTWIN\n"   # base 15, count 16: O0 = bit 1
+        own |= (1 if j >= 8 else 0) << 2 * j        # O8..O13 to port 1
+    s0 = lit("r1", 16 << 4 | 15) + "csrw r1, POUTWIN\n"   # base 15 is stored as 12: O0 = bit 4
     s0 += lit("r1", own & 0xFFFF) + "csrw r1, PINOWN_LO\n" + lit("r1", own >> 16) + "csrw r1, PINOWN_HI\n"
     s0 += lit("r2", 0xA5C3) + "outp r2\nsetoe 0xF0\n"
     s0 += lit("r1", 16 << 4 | 8) + "csrw r1, PINWIN\ninp r4\nst r4, [r0+0]\n"
     s0 += lit("r1", 1 << 4 | 15) + "csrw r1, PINWIN\ninp r4\nst r4, [r0+1]\nhalt\n"
-    s1 = lit("r1", 8 << 4 | 7) + "csrw r1, POUTWIN\n" + lit("r2", 0x00FF) + "outp r2\nsetoe 0xFF\nhalt\n"
+    s1 = lit("r1", 8 << 4 | 8) + "csrw r1, POUTWIN\n" + lit("r2", 0x00FF) + "outp r2\nsetoe 0xFF\nhalt\n"
     stim = lambda n: 0xB6D3
     b, model, st = await port_run(dut, [s0, s1], 200, stim=stim)
     o, e = b.pin_trace[-1][1], b.pin_trace[-1][2]
     exp_o = exp_e = 0
     for j in range(14):
-        if j < 7:
-            bit = (j - 15) % 16
+        if j < 8:
+            bit = (j - 12) % 16
             exp_o |= (0xA5C3 >> bit & 1) << j
             exp_e |= (0x00F0 >> bit & 1) << j
         else:
-            bit = j - 7
+            bit = j - 8
             if bit < 8:
                 exp_o |= (0x00FF >> bit & 1) << j
                 exp_e |= (0x00FF >> bit & 1) << j

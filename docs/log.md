@@ -51,3 +51,8 @@ PDK version changes.
 - Area (yosys, slow lib, pre-layout): pe_port 49.4k um2 each (4 of them ~198k), pe_core 167k,
   host_spi 21.8k; total std cells 387k um2 (was 160k). Place + resize: 598k um2 incl. macros at
   50% utilisation, slow corner at 18 ns worst +0.92 ns (MET, IMEM enable path).
+- Routing: the first R3 gds run failed in detailed routing (GRT: Metal3 115%, total 84.5% vs
+  20.6% on main; Metal3 is the only horizontal routing layer on this process). Fixes so far:
+  async-reset flops (no tie cell + reset gating per flop), pin-space pin mux (ports rotate their
+  own window), GRT_ADJUSTMENT 0.1, and two trims Thomas approved on 2026-12-07: FIFOs 2 x 16 and
+  output window base on 4-pin boundaries. yosys (slow lib, flat): 364k -> 320k um2.
