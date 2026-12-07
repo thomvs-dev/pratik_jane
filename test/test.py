@@ -267,3 +267,215 @@ async def test_uart(dut):
     assert all(w == (0x200 | b << 1) for w, b in zip(raw, rx_msg)), "start 0 and stop 1 in every frame"
     pstat = await h.rd_csr(1, K.CSR_PSTAT)
     assert pstat >> 8 & 0x7F == 0, f"no sticky errors on the RX port, PSTAT {pstat:#x}"
+
+
+async def load_and_run(dut, h, src, dmem=None, mask=0x1):
+    prog = assemble(src)
+    await h.wr_mem(K.HC_WR_IMEM, 0, [prog.get(a, 0) for a in range(max(prog) + 1)])
+    for a, words in (dmem or {}).items():
+        await h.wr_mem(K.HC_WR_DMEM, a, words)
+    for t in range(4):
+        if mask >> t & 1:
+            await h.xfer([K.HC_SET_PC, t, 0, 0x80 * t])
+    await h.xfer([K.HC_RUN, mask])
+
+
+@cocotb.test()
+async def test_spi(dut):
+    """R4 SPI master firmware (SYNC_MASTER, mode 0, MSB first, SCK = clk/16) against an
+    independent bit-level SPI slave model: MOSI = uio[0], SCK = uio[1], CS = uio[2] (GPIO bit
+    of the same window), MISO = ui[0]."""
+    from cocotb.triggers import RisingEdge
+    h = await start(dut)
+    tx = [0x9F, 0x00, 0xA5, 0x3C]
+    resp = [0xFF, 0xC2, 0x20, 0x17]          # what the slave sends back, byte by byte
+    seen, sent = [], []
+
+    async def slave():
+        cs0 = sck0 = 1
+        bits = rx = cnt = 0
+        out = list(resp)
+        cur = None
+        while True:
+            await RisingEdge(dut.clk)
+            o, oe = int(dut.uio_out.value), int(dut.uio_oe.value)
+            cs = (o >> 2 & 1) if oe >> 2 & 1 else 1
+            sck, mosi = o >> 1 & 1, o & 1
+            if cs0 and not cs:                         # select: first MISO bit now
+                cur = out.pop(0) if out else 0
+                sent.append(cur)
+                bits = rx = cnt = 0
+                dut.uart_rx.value = cur >> 7 & 1
+            elif not cs and sck and not sck0:          # rising: sample MOSI
+                rx = rx << 1 | mosi
+                cnt += 1
+            elif not cs and sck0 and not sck:          # falling: next MISO bit
+                if cnt == 8:
+                    seen.append(rx)
+                    rx = cnt = 0
+                    cur = out.pop(0) if out else 0
+                    sent.append(cur)
+                    dut.uart_rx.value = cur >> 7 & 1
+                else:
+                    dut.uart_rx.value = cur >> (7 - cnt) & 1
+            cs0, sck0 = cs, sck
+
+    cocotb.start_soon(slave())
+    src = f"""
+        ldi r1, 0x30                    ; window O0-O2: MOSI, SCK (PCLKPIN 1), CS (gout bit 2)
+        csrw r1, POUTWIN
+        ldi r1, 0x18                    ; MISO = I8 = ui[0]
+        csrw r1, PINWIN
+        ldi r1, 1
+        csrw r1, PCLKPIN
+        ldi r1, {K.PM_SYNC_MASTER}      ; mode 0, MSB first
+        csrw r1, PMODE
+        ldi r1, 8
+        csrw r1, PDIV
+        setp 4                          ; CS high
+        setoe 7
+        setp 0                          ; CS low
+        ldi r3, 0
+        ldih r3, 1
+        ldi r5, {len(tx)}
+    l:  ld r2, [r3+0]
+        push r2
+        start_txrx 8
+        pull r4                         ; blocks until the byte is in
+        st r4, [r3+16]
+        addi r3, r3, 1
+        djnz r5, l
+        setp 4                          ; CS high
+        halt
+    """
+    await load_and_run(dut, h, src, {0x100: tx})
+    await ClockCycles(dut.clk, 1500)
+    st = await h.xfer([K.HC_STATUS, 0, 0, 0, 0, 0])
+    assert st[5] & 1 == 0, "firmware halted"
+    assert seen == tx, f"slave saw {[hex(x) for x in seen]}"
+    got = await h.rd_mem(K.HC_RD_DMEM, 0x110, len(tx))
+    assert got == resp, f"master read {[hex(x) for x in got]}"
+
+
+def i2c_master_fw(ops, half=3):
+    """Straight-line I2C master firmware for SDA = O0/I0, SCL = O1/I1 (open drain, filtered).
+    ops: list of ("start",) ("stop",) ("wbyte", v, dmem_ack_addr) ("rbyte", dmem_addr, nack)."""
+    L = ["ldi r1, 0x20", "csrw r1, POUTWIN", "ldi r1, 0x20", "csrw r1, PINWIN",
+         "ldi r1, 3", "csrw r1, ODEN", "csrw r1, FILT", "setp 3", "setoe 3"]
+    n = [0]
+
+    def dly():
+        n[0] += 1
+        return [f"ldi r6, {half}", f"dl{n[0]}: djnz r6, dl{n[0]}"]
+
+    def clock(sda, read_to=None):
+        out = [f"setp {sda}"] + dly() + [f"setp {sda | 2}", "wait high, 1"] + dly()
+        if read_to:
+            out += ["inp r4", "andi r4, 1", "add r5, r5, r5", "or r5, r5, r4"]
+        return out + [f"setp {sda}"]
+
+    for op in ops:
+        if op[0] == "start":
+            L += ["setp 3"] + dly() + ["setp 2"] + dly() + ["setp 0"]
+        elif op[0] == "stop":
+            L += ["setp 0"] + dly() + ["setp 2", "wait high, 1"] + dly() + ["setp 3"]
+        elif op[0] == "wbyte":
+            for i in range(7, -1, -1):
+                L += clock(op[1] >> i & 1)
+            L += ["ldi r5, 0"] + clock(1, read_to=True) + [f"st r5, [r0+{op[2]}]"]
+        elif op[0] == "rbyte":
+            L += ["ldi r5, 0"]
+            for _ in range(8):
+                L += clock(1, read_to=True)
+            L += [f"st r5, [r0+{op[1]}]"] + clock(1 if op[2] else 0)
+    return "\n".join(L + ["halt"])
+
+
+@cocotb.test()
+async def test_i2c(dut):
+    """R4 I2C master firmware on open-drain uio pins with input filters and clock stretching
+    (WAIT high on SCL), against an independent I2C slave model at address 0x50: write one byte,
+    then read one byte back. Bus = wired-AND of the chip's open-drain pins and the slave."""
+    from cocotb.triggers import RisingEdge
+    h = await start(dut)
+    addr, wdata, rdata = 0x50, 0xA7, 0x3C
+    log = {"rx": [], "start": 0, "stop": 0, "acked_read": None}
+
+    async def slave():
+        sda_low = scl_low = False
+        sda0 = scl0 = 1
+        st = "idle"
+        bits = byte = cnt = 0
+        rw = 0
+        stretch = 0
+        tx = rdata
+        while True:
+            await RisingEdge(dut.clk)
+            o, oe = int(dut.uio_out.value), int(dut.uio_oe.value)
+            m_sda = not (oe & 1 and not o & 1)
+            m_scl = not (oe >> 1 & 1 and not o >> 1 & 1)
+            if stretch:
+                stretch -= 1
+                scl_low = stretch > 0
+            sda = int(m_sda and not sda_low)
+            scl = int(m_scl and not scl_low)
+            dut.uio_in.value = sda | scl << 1
+            if scl and scl0 and sda0 and not sda:              # START
+                log["start"] += 1
+                st, cnt, byte = "addr", 0, 0
+            elif scl and scl0 and not sda0 and sda:            # STOP
+                log["stop"] += 1
+                st, sda_low = "idle", False
+            elif scl and not scl0 and st in ("addr", "wr", "ack_in"):    # SCL rising: sample
+                if st == "ack_in":
+                    log["acked_read"] = sda == 0
+                    st = "idle"
+                else:
+                    byte = byte << 1 | sda
+                    cnt += 1
+            elif not scl and scl0:                              # SCL falling: drive
+                if st in ("addr", "wr") and cnt == 8:
+                    if st == "addr":
+                        rw = byte & 1
+                        ok = byte >> 1 == addr
+                    else:
+                        log["rx"].append(byte)
+                        ok = True
+                    sda_low = ok
+                    st = ("ack_r" if rw else "ack_w") if st == "addr" else "ack_w"
+                    if not ok:
+                        st = "idle"
+                    cnt = byte = 0
+                elif st == "ack_w":                             # end of our ACK
+                    sda_low = False
+                    st = "wr"
+                    stretch = 30                                # hold SCL low a while
+                    scl_low = True
+                elif st == "ack_r" or st == "rd":
+                    if st == "ack_r":
+                        bits = 0
+                    if bits < 8:
+                        sda_low = not (tx >> (7 - bits) & 1)
+                        bits += 1
+                        st = "rd"
+                    else:
+                        sda_low = False
+                        st = "ack_in"
+            sda0, scl0 = sda, scl
+
+    cocotb.start_soon(slave())
+    fw = i2c_master_fw([("start",), ("wbyte", addr << 1, 0), ("wbyte", wdata, 1), ("stop",),
+                        ("start",), ("wbyte", addr << 1 | 1, 2), ("rbyte", 3, True), ("stop",)])
+    await load_and_run(dut, h, fw)
+    for _ in range(40):
+        await ClockCycles(dut.clk, 500)
+        st = await h.xfer([K.HC_STATUS, 0, 0, 0, 0, 0])
+        if st[5] & 1 == 0:
+            break
+    assert st[5] & 1 == 0, "firmware halted"
+    acks = await h.rd_mem(K.HC_RD_DMEM, 0, 4)
+    assert acks[:3] == [0, 0, 0], f"ACK bits (0 = ACK) {acks[:3]}"
+    assert log["rx"] == [wdata], f"slave received {log['rx']}"
+    assert acks[3] == rdata, f"master read {acks[3]:#x}"
+    assert log["acked_read"] is False, "master NACKs the last read byte"
+    assert log["start"] == 2 and log["stop"] == 2

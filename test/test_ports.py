@@ -12,15 +12,18 @@ import random
 import cocotb
 
 from test_core import (D_CSR_RD, D_CSR_WR, D_REG_WR, Bench, K, Model, assemble, compare,
-                       compare_pins, replay)
+                       compare_pins, loopback, replay)
 
 PSTAT_BUSY = 1 << 6
 
 
-async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ahead=None, on_run=None):
+async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ahead=None, on_run=None, loop=False):
     """Assemble one program per thread (thread t at bases[t]), run, lockstep-check, return
     (bench, model, state)."""
     b = Bench(dut, stim)
+    if loop:                                     # I0-I7 = O0-O7 two cycles earlier
+        base_stim = stim or (lambda n: 0)
+        b.pins = loopback(base_stim, b.outs)
     await b.start()
     imem = [0] * 1024
     bases = bases or [t * 256 for t in range(len(srcs))]
@@ -31,6 +34,10 @@ async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ah
     model.imem = list(imem)
     model.idx0 = 1
     model.pins_in = stim
+    if loop:
+        mouts = {}
+        model.pins_in = loopback(base_stim, mouts)
+        model.pin_hook = mouts
     await b.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
     for t, p in enumerate(bases):
         await b.op(D_REG_WR, thread=t, addr=8, wdata=p)

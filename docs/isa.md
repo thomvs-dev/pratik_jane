@@ -48,8 +48,8 @@ change them here first, then in the RTL and the model.
 - CSRR rd, csr / CSRW rs, csr use bits [10:8] for the register.
 - MOVG functions 4 to 7 and JMP kinds 2 and 3 are reserved: NOP plus the sticky ILLEGAL bit (SC-3).
 - Port instructions (PINS, PCTL, GETTS, SETPT, PUSH, PULL and the NB forms) are implemented since
-  R3; their behaviour is in [ports.md](ports.md). CRC, LCU, LA and WAIT instructions (and the CRC
-  and LA PCTL actions) are still NOPs; their blocks arrive in R4, R6 and R7.
+  R3 and WAIT since R4; their behaviour is in [ports.md](ports.md). CRC, LCU and LA instructions
+  (and the CRC and LA PCTL actions) are still NOPs; their blocks arrive in R6 and R7.
 
 ## CSRs (thread view)
 

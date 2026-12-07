@@ -23,7 +23,8 @@ module tb ();
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
 
-  // UART helpers for test_uart: ui[0] comes from uart_rx (idle high), and uart_tx is
+  // Serial helpers for test_uart / test_spi: ui[0] comes from uart_rx (idle high; also the
+  // SPI MISO line), and uart_tx is
   // uio[0] with a pull-up while the pin is not driven.
   reg  uart_rx = 1'b1;
   wire uart_tx = uio_oe[0] ? uio_out[0] : 1'b1;

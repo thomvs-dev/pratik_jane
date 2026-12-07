@@ -32,6 +32,7 @@ def build():
         ("MOVG", s["movg_fn"], 3),
         ("BCC", s["bcc_cond"], 2),
         ("PINS", s["pins_kind"], 2),
+        ("WC", s["wait_cond"], 2),
         ("PCTL", s["pctl_act"], 4),
         ("PM", s["pmode"], 3),
         ("BLK", s["blocked_reason"], 3),

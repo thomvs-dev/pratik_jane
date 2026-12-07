@@ -32,7 +32,7 @@ SEED_OFFSET = int(os.environ.get("LOCKSTEP_SEED_OFFSET", "0"))   # rerun one fai
 CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
-PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x27, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
+PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
 
 
 def pin_stim(seed):
@@ -177,6 +177,7 @@ class Bench:
                 v, _, when = await self.op(D_CSR_RD, thread=t, addr=a)
                 st["port"].append((when - 1, t, a, v))       # value of the cycle before the ack
         st["pinown"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_PINOWN_LO, K.CSR_PINOWN_HI)]
+        st["odfl"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_ODEN, K.CSR_FILT)]
         return st
 
 
@@ -232,6 +233,7 @@ def compare(model, st, rtl_trace, log):
     for c, t, a, rv, mv in getattr(model, "port_probe", []):
         assert rv == mv, f"T{t} port CSR {a:#x} at cycle {c}: rtl {rv:#06x} model {mv:#06x}"
     assert st["pinown"] == [model.pinown & 0xFFFF, model.pinown >> 16], "PINOWN"
+    assert st["odfl"] == [model.oden, model.filt], "ODEN / FILT"
     log.info("lockstep OK: %d retire records, %d blocked", len(mt), sum(r.blocked for r in model.trace))
 
 
@@ -259,9 +261,12 @@ def random_insn(rng):
         w = (w & 0xFFF8) | 0               # r0, often a small value: short waits
     if op == K.OP_CSR and rng.random() < 0.5:   # port and pin CSRs
         w = (w & 0xFF00) | rng.choice([0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x27, 0x2A, 0x2B,
-                                       0x2C, 0x2D, 0x2E, 0x2F, 0x70, 0x71])
+                                       0x2C, 0x2D, 0x2E, 0x2F, 0x70, 0x71, 0x25, 0x28, 0x29,
+                                       0x72, 0x73])
     if op == K.OP_SYS and sub in (K.SYS_SEV, K.SYS_CEV) and rng.random() < 0.5:
         w = (w & 0xF0FF) | rng.choice([K.SYS_PUSH, K.SYS_PULL, K.SYS_SETPT, K.SYS_GETTS]) << 8
+    if op == K.OP_WAIT and rng.random() < 0.8:
+        w |= 1 << 9                        # mostly with timeout: keep threads moving
     if op == K.OP_SYS and (w >> 8 & 15) in (K.SYS_PUSH, K.SYS_PULL) and rng.random() < 0.8:
         w |= 0x80                          # mostly non-blocking: keep threads moving
     return w
@@ -284,11 +289,11 @@ def port_program(rng, t):
         return [f"ldi {reg}, {v & 0xFF}", f"ldih {reg}, {v >> 8 & 0xFF}"]
 
     def cfg():
-        mode = rng.choice([0, 1, 1, 1])
+        mode = rng.choice([0, 1, 1, 2, 2, 3, 3, 4])
         k = rng.choice([0, 0, 0, 1, 2, 3])
         pm = (mode | rng.getrandbits(1) << 3 | k << 4 | rng.getrandbits(1) << 9 |
               rng.getrandbits(1) << 10 | rng.getrandbits(1) << 12 | rng.getrandbits(1) << 13 |
-              rng.getrandbits(1) << 14)
+              rng.getrandbits(1) << 14 | rng.getrandbits(2) << 7)
         out = []
         out += lit("r1", pm) + ["csrw r1, PMODE"]
         out += lit("r1", rng.choice([0, 1, 1, 2, 3, 5])) + ["csrw r1, PDIV"]
@@ -299,10 +304,11 @@ def port_program(rng, t):
         out += lit("r1", rng.randrange(1, 17) << 4 | ib) + ["csrw r1, PINWIN"]
         out += lit("r1", rng.choice([0, 1, 2, 3]) << 5) + ["csrw r1, PCOUNT"]
         out += [f"ldi r1, {rng.choice([0, 1, 1, 2])}", "csrw r1, PSTART"]
+        out += [f"ldi r1, {rng.choice([k + 1, k + 2, rng.randrange(16)])}", "csrw r1, PCLKPIN"]
         return out
 
     def op():
-        c = rng.randrange(14)
+        c = rng.randrange(17)
         n = rng.randint(1, 16)
         if c == 0:
             return lit("r2", rng.getrandbits(16)) + [rng.choice(["push r2", "pushnb r2", "pushnb r2"])]
@@ -337,6 +343,18 @@ def port_program(rng, t):
         if c == 12:
             return lit("r1", rng.getrandbits(16)) + [rng.choice(["csrw r1, POUT", "csrw r1, POE", "csrw r1, PT",
                                                                   "csrw r1, PSTAT", "csrw r1, PDIV"])]
+        if c == 14:          # WAIT with a timeout armed a little ahead
+            w = rng.choice(["wait.to low", "wait.to high", "wait.to rise", "wait.to fall",
+                            "wait.to.ts rise", "wait.to.ts fall", "wait.to.ts high"])
+            pre = ["gett r3", f"addi r3, r3, {rng.randint(4, 31)}", "setpt r3"]
+            return pre + [f"{w}, {rng.randrange(16)}", "csrr r5, PSTAT", f"st r5, [r0+{rng.randrange(64)}]"]
+        if c == 15:
+            pre = ["gett r3", f"addi r3, r3, {rng.randint(4, 31)}", "setpt r3"]
+            return (pre + lit("r1", rng.getrandbits(16)) + ["csrw r1, PMATCH"] +
+                    lit("r1", rng.choice([1, 3, 0xF, rng.getrandbits(16)])) + ["csrw r1, PMASK",
+                    rng.choice(["waitp.to", "waitp.to.ts"]), "getts r6", f"st r6, [r0+{rng.randrange(64)}]"])
+        if c == 16:
+            return lit("r1", rng.getrandbits(16)) + [rng.choice(["csrw r1, ODEN", "csrw r1, FILT"])]
         return ["pull r4", f"st r4, [r0+{rng.randrange(64)}]"] if rng.random() < 0.3 else ["nop"]
 
     for _ in range(rng.randint(1, 3)):

@@ -6,9 +6,9 @@ built independently and compared cycle by cycle. Decisions marked **(new)** fill
 architecture leaves open. Change them here first.
 
 R3 implements modes GPIO and SHIFT (asynchronous serial), the TX/RX FIFOs, the fractional bit
-divider, the pending timed-op slot and the port timestamp. SYNC_MASTER, SYNC_SLAVE, EDGE_TS,
-`WAIT`, PMATCH/PMASK, PCLKPIN, open drain and the pin filters arrive in R4; until then those modes
-behave as GPIO, `WAIT` is a NOP and the R4 CSRs read 0.
+divider, the pending timed-op slot and the port timestamp. R4 adds SYNC_MASTER, SYNC_SLAVE,
+EDGE_TS, `WAIT` (edge, level, pattern, timeout, timestamp), PMATCH/PMASK, PCLKPIN, open drain and
+the input filters (sections at the end). Mode 5-7 behave as GPIO.
 
 ## Time and cycles
 
@@ -151,3 +151,76 @@ likewise PULL and an RX push.
 
 Writes to PMODE, PDIV, PFRAC, POUTWIN, PINWIN, PCOUNT and PSTART while BUSY are ignored and set
 CFGERR (SC-8). CSR writes act in EX like any CSRW.
+
+# R4 additions
+
+## SYNC_MASTER (PMODE[2:0] = 2)
+
+- Clock pin: output window bit `c = PCLKPIN[3:0]` (must be at or above the `k` data bits; the
+  other window bits still show `gout`). CPOL = PMODE[7] is the clock level while not BUSY.
+- The divider runs as in SHIFT, but each tick is **half** an SCK period: the clock pin toggles
+  in the cycle after each tick, so it has the same timing as a data bit (visible from the cycle
+  after the tick). One group of `k` bits takes two ticks; a word takes `2 * ceil(n / k)` ticks.
+- Ticks of a word are numbered `t = 1, 2, ...`. Odd ticks are leading clock edges (away from
+  CPOL), even ticks trailing edges.
+- CPHA = PMODE[8] = 0: RX samples at odd ticks; TX shifts to the next group at even ticks (not at
+  the last one). CPHA = 1: RX samples at even ticks; TX shifts at odd ticks from t = 3.
+  In both cases group 0 is on the data pins from `f+1` like SHIFT.
+- RX samples are the input window bits `0..k-1` of the tick cycle (PMODE[9] majority applies).
+  Word end, FIFOs, frames (F), UNDERFLOW, OVERFLOW and PTS follow the SHIFT rules, with the word
+  ending at its last tick. Resync bits PMODE[10], [11] are ignored.
+
+## SYNC_SLAVE (PMODE[2:0] = 3)
+
+- Clock: input window bit `PCLKPIN[3:0]`. A clock edge is seen in cycle `e` when that bit differs
+  from its value in cycle `e-1` while BUSY. Edges take the place of ticks (the divider is not
+  used); leading = an edge away from CPOL. Sampling and shifting follow the SYNC_MASTER rules for
+  CPHA, so a TX group change appears from `e+1` (two cycles before the pad).
+- Chip select is up to the firmware (WAIT on the CS pin, then START, STOP at the end).
+
+## EDGE_TS (PMODE[2:0] = 4)
+
+- After START_RX (or START_TXRX: the TX half is ignored), every cycle `e` in which input window
+  bit 0 differs from its value in cycle `e-1` pushes `TIME[15:0]` of cycle `e` into the RX FIFO and
+  sets PTS to it. A full FIFO drops it and sets OVERFLOW. With `F > 0` the transfer ends after
+  `F` timestamps, otherwise at STOP. The first comparison is between `f` and `f+1`.
+
+## WAIT (opcode 0x9)
+
+`WAIT` [11:10] cond (0 low, 1 high, 2 rise, 3 fall), [9] TO, [8] TS, [7] PAT, [3:0] input pin.
+
+- The pin is an index into the 16-bit input space I0-I15 (after the filters), not the window.
+- Level conditions (and PAT) are checked in RD each turn: the thread blocks until they hold.
+  PAT: `(PIN & PMASK) == (PMATCH & PMASK)` on the input window value (cond and pin ignored).
+- Edge conditions: the first turn that evaluates the WAIT arms the port's edge watcher (pin,
+  direction) and blocks. From the next cycle the port watches every cycle; the first matching
+  edge (pin value differs from the previous cycle in the right direction) is latched with its
+  cycle `e`. The WAIT passes in the first turn after the latch. **(new)** An edge between turns is
+  never missed, an edge before the first evaluation does not count.
+- TS: on pass, PTS = TIME[15:0] of the latched edge cycle `e` (edge) or of the RD cycle (level,
+  PAT).
+- TO: while blocked, the thread also passes in the first turn whose RD cycle has
+  `(TIME - PT) mod 2^16 < 2^15` (TIME has reached the armed time); then C = 1 and TIMEOUT
+  (PSTAT[13]) is set. Otherwise the pass sets C = 0. Without TO, C is unchanged.
+- WAIT does not touch Z. Its EX writes nothing else; it is not a register write.
+
+## Pins: open drain and filters (global CSRs)
+
+- `ODEN` (0x72) [7:0]: uio pin O_j with ODEN[j] = 1 is open drain: the pad drives 0 when the
+  owner's OE bit is 1 and its value is 0, and floats otherwise (uio_out = 0, uio_oe = oe & ~val).
+- `FILT` (0x73) [15:0]: input I_j with FILT[j] = 1 is the majority of the synchronised samples of
+  the cycle and the two before it: a clean edge arrives one cycle later, a one-cycle spike is
+  removed. Ports, WAIT and the input window all see the filtered value.
+- Both reset to 0. Any thread (CSRW) or the host can write them.
+
+## R4 CSRs
+
+| Addr | Name | Notes |
+|---|---|---|
+| 0x25 | PCLKPIN | [3:0] clock window bit for SYNC modes |
+| 0x28 | PMATCH | WAIT PAT pattern |
+| 0x29 | PMASK | WAIT PAT mask |
+| 0x72 | ODEN | global, [7:0] |
+| 0x73 | FILT | global, [15:0] |
+
+PCLKPIN is a config CSR (ignored with CFGERR while BUSY); PMATCH and PMASK are not.
