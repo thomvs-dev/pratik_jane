@@ -59,6 +59,8 @@ class Port:
         # pending slot: dict(kind, val, act, T, late) or None
         self.pend = None
         self._sets = set()
+        self.eop = self.serr = False
+        self._lcu = None        # the LCU while it is on for this port (docs/lcu.md)
         self.sn_tx = None       # CRC snoop bit events of the last end_cycle (docs/crc.md)
         self.sn_rx = None
 
@@ -105,15 +107,17 @@ class Port:
 
     def pstat(self):
         return (len(self.txf) | len(self.rxf) << 3 | int(self.busy) << 6 | int(self.pend is not None) << 7 |
-                int(self.late) << 8 | int(self.under) << 9 | int(self.over) << 10 | int(self.tout) << 13 | int(self.cfgerr) << 14)
+                int(self.late) << 8 | int(self.under) << 9 | int(self.over) << 10 | int(self.eop) << 11 |
+                int(self.serr) << 12 | int(self.tout) << 13 | int(self.cfgerr) << 14)
 
     def csr_read(self, a, pins_in):
         return {0x0: self.pmode, 0x1: self.pdiv, 0x2: self.pfrac, 0x3: self.poutwin, 0x4: self.pinwin,
                 0x5: self.pclk, 0x8: self.pmatch, 0x9: self.pmask, 0x6: self.frame << 5, 0x7: self.pstart, 0xA: self.pts, 0xB: self.pstat(), 0xC: self.gout,
                 0xD: self.goe, 0xE: self.inwin(pins_in), 0xF: self.pt}.get(a & 15, 0)
 
-    def outputs(self):
-        """(value, oe, base, count) of the output window in this cycle."""
+    def outputs(self, lcu=None):
+        """(value, oe, base, count) of the output window in this cycle; lcu = the LCU if it is
+        attached to this port."""
         val = self.gout
         mode = self.pmode & 7
         if mode in (K.PM_SHIFT, K.PM_SYNC_MASTER, K.PM_SYNC_SLAVE):
@@ -126,6 +130,11 @@ class Port:
         if mode == K.PM_SYNC_MASTER:
             ck = (self.pmode >> 7 & 1) ^ self.hph
             val = (val & ~(1 << self.pclk) & M16) | ck << self.pclk
+        if lcu is not None and lcu.on(self):
+            b0, b1 = lcu.pins(self)
+            val = (val & ~1 & M16) | b0
+            if lcu.diff:
+                val = (val & ~2 & M16) | b1 << 1
         return val, self.goe, self.poutwin & 15, min(16, self.poutwin >> 4 & 31)
 
     # ------------------------------------------------------------ helpers
@@ -157,13 +166,16 @@ class Port:
             return
         self.tsr = self.load_tx(self.txf.popleft(), n)
         self.sn_tx = self.pin0()
+        if self._lcu is not None:
+            self._lcu.load(self, self.sn_tx)
         self.tx = True
         self.rx = act == 2
         self.pts = (now + 1) & M16
 
     # ------------------------------------------------------------ one cycle
-    def end_cycle(self, now, pins_in, cmd, wcmd=None, run=True):
+    def end_cycle(self, now, pins_in, cmd, wcmd=None, run=True, lcu=None):
         self._sets = set()
+        self._lcu = lcu if lcu is not None and lcu.on(self) else None
         self.sn_tx = self.sn_rx = None
         win = self.inwin(pins_in)
         cur8 = win & 0xFF
@@ -195,6 +207,26 @@ class Port:
             self.acc = nxt - P if tick else nxt
         elif active and mode == K.PM_SYNC_SLAVE:
             tick = clk_in != self.clkprev
+        tx0, rx0 = self.tx, self.rx
+        dec = None
+        if self._lcu is not None:                  # docs/lcu.md: pre-stall view, then the stall
+            pre = dict(txev=False, txb=0, txend=False)
+            if tick and self.tx:
+                we = self.done_bits + 1 >= self.n
+                nx = bool(self.pmode >> 12 & 1) and (self.frame == 0 or self.words + 1 < self.frame) and tx_len0 > 0
+                pre["txev"] = not we or nx
+                pre["txend"] = we and not nx
+                if we:
+                    w = self.load_tx(self.txf[0], self.n) if self.txf else 0
+                    pre["txb"] = w & 1 if self.lsb else w >> 15 & 1
+                else:
+                    t = (self.tsr >> 1 if self.lsb else self.tsr << 1) & M16
+                    pre["txb"] = t & 1 if self.lsb else t >> 15 & 1
+            dec = self._lcu.step(self, tick, pre, samp, win, self.e0prev)
+            tick = dec["rxtick"] if dec["rxsel"] else (tick and not dec["stall"])
+            samp = (samp & ~1) | dec["rxbit"]
+        elif lcu is not None:                      # attached but not on
+            lcu.off(self)
         if tick:
             if syncx:
                 hph = self.hph
@@ -241,7 +273,7 @@ class Port:
                     else:
                         more_rx = bool(self.pmode >> 13 & 1) and frame_left
                         if more_rx:
-                            if self.pmode >> 10 & 1 and mode == K.PM_SHIFT:
+                            if self.pmode >> 10 & 1 and mode == K.PM_SHIFT and not self.pmode >> 11 & 1:
                                 self.rx, self.wait_edge, self.acc = False, True, 0
                             else:
                                 self.pts = (now + 1) & M16
@@ -261,6 +293,15 @@ class Port:
                 self.rxf.append(now & M16)
             if self.frame and self.words >= self.frame:
                 self.rx = False
+        # resync on every edge (PMODE[11], RX only), then the LCU's end of packet
+        if self.pmode >> 11 & 1 and mode == K.PM_SHIFT and rx0 and not tx0 and e0 != self.e0prev:
+            self.acc = P >> 1
+        if dec is not None and dec["eop"]:
+            self.rx, self.acc = False, 0
+            self.pts = now & M16
+            self._set('eop')
+        if dec is not None and dec["serr"]:
+            self._set('serr')
         self.clkprev, self.e0prev = clk_in, e0
 
         # ---- pending slot firing (STOP empties it first)
@@ -351,7 +392,8 @@ class Port:
 
     def clear_flags(self, m):
         # set wins over clear: a flag set earlier in this cycle stays set
-        for bit, name in ((1, "late"), (2, "under"), (4, "over"), (0x20, "tout"), (0x40, "cfgerr")):
+        for bit, name in ((1, "late"), (2, "under"), (4, "over"), (8, "eop"), (0x10, "serr"), (0x20, "tout"),
+                          (0x40, "cfgerr")):
             if m & bit and name not in self._sets:
                 setattr(self, name, False)
 
@@ -381,7 +423,7 @@ class Port:
         elif a == 0x7:
             self.pstart = v
         elif a == 0xB:
-            self.clear_flags(v >> 8 & 0x67)
+            self.clear_flags(v >> 8 & 0x7F)
         elif a == 0xC:
             self.gout = v
         elif a == 0xD:

@@ -24,6 +24,7 @@ project:
     - "pe_sched.v"
     - "pe_port.v"
     - "pe_crc.v"
+    - "pe_lcu.v"
     - "sram_wrap.v"
     - "sram_bb.v"
 

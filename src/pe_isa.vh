@@ -89,6 +89,12 @@ localparam [2:0] PM_SHIFT = 3'd1;
 localparam [2:0] PM_SYNC_MASTER = 3'd2;
 localparam [2:0] PM_SYNC_SLAVE = 3'd3;
 localparam [2:0] PM_EDGE_TS = 3'd4;
+// LM
+localparam [2:0] LM_False = 3'd0;
+localparam [2:0] LM_NRZI = 3'd1;
+localparam [2:0] LM_USB = 3'd2;
+localparam [2:0] LM_CAN = 3'd3;
+localparam [2:0] LM_MANCH = 3'd4;
 // BLK
 localparam [2:0] BLK_NONE = 3'd0;
 localparam [2:0] BLK_WEV = 3'd1;
@@ -211,5 +217,13 @@ localparam [7:0] CSR_CRCB_VAL_LO = 8'h4B;
 localparam [15:0] CSR_CRCB_VAL_LO_RST = 16'h0000;
 localparam [7:0] CSR_CRCB_VAL_HI = 8'h4C;
 localparam [15:0] CSR_CRCB_VAL_HI_RST = 16'h0000;
+localparam [7:0] CSR_LCU_CFG = 8'h50;
+localparam [15:0] CSR_LCU_CFG_RST = 16'h0000;
+localparam [7:0] CSR_LCU_SBITS = 8'h51;
+localparam [15:0] CSR_LCU_SBITS_RST = 16'h0000;
+localparam [7:0] CSR_LCU_TPIDL = 8'h52;
+localparam [15:0] CSR_LCU_TPIDL_RST = 16'h0000;
+localparam [7:0] CSR_LCU_STAT = 8'h53;
+localparam [15:0] CSR_LCU_STAT_RST = 16'h0000;
 localparam [15:0] ID_MAGIC = 16'h5045;
 localparam [7:0] ISA_VERSION = 8'd3;
