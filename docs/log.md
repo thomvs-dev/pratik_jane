@@ -68,3 +68,19 @@ PDK version changes.
   the thread stops running) needs a host-halt test.
 - Area (yosys, slow lib, flat): 320k -> 353k um2 (+33k for R4). Routing is parked until the
   end (Thomas 2026-12-07).
+
+## 2026-12-07: R6 part 1, CRC units
+
+- Two CRC units (docs/crc.md): A 16-bit, B 32-bit (v2 planned two 32-bit units; no protocol
+  needs two 32-bit CRCs at once). MSB-first and reflected engines, 4 bits per cycle, CRCBUSY
+  interlock (v3 3.5), helper ownership HOWN + OWNERR (SC-2), snoop of a port's TX or RX bit
+  stream with a SKIP count (USB SYNC/PID).
+- Tests (test_crc.py): 11 catalogue CRCs against the published "123456789" check values and a
+  textbook Rocksoft-model implementation (USB CRC5/CRC16, CAN CRC15, Ethernet CRC32, BZIP2,
+  1-Wire, SD CRC7, XMODEM, CCITT, GSM CRC3, SWD parity); CRCBUSY blocks exactly when n > 4 x
+  spacing; ownership isolation; USB CRC16 over a looped-back port gives residue 0xB001; STOP mid
+  word feeds exactly the bits on the pin wave; CRC-heavy random lockstep.
+- Mutations: 9 seeded RTL mutations (busy threshold, reflected feedback term, MSB-first order,
+  non-owner read, OWNERR, SKIP, STOP on TX and RX, last-shift event) are all caught by the
+  directed tests. Random lockstep alone caught 5 of them.
+- Area (yosys, slow lib, flat): 353k -> 396k um2 (+43k: unit A 13.7k, unit B 23.1k, glue).

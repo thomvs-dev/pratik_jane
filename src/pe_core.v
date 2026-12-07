@@ -11,8 +11,8 @@
 //    also happen in RD, thread-owned actions in EX (v3 3.4).
 // Nothing in EX or later changes a PC or squashes an instruction (design rule 12).
 //
-// Port, CRC, LCU, LA and match-unit instructions are decoded but are no-ops until their
-// blocks land (R3, R6, R7). The model (model/pe_model.py) mirrors that exactly.
+// LCU, LA and match-unit instructions are decoded but are no-ops until their blocks land
+// (R6, R7). Ports since R3/R4, CRC units since R6. The model mirrors that exactly.
 `default_nettype none
 
 module pe_core #(
@@ -106,6 +106,8 @@ module pe_core #(
     reg  [7:0]  oden;                          // open drain on O0-O7 (R4)
     reg  [15:0] filt;                          // majority-3 input filter on I0-I15 (R4)
     reg  [15:0] pf1, pf2;                      // pins_in of the last two cycles
+    reg  [5:0]  hown;                          // helper owners: CRC A, CRC B, LCU (R6, SC-2)
+    reg  [3:0]  ownerr;                        // TSTAT[1]: helper access by a non-owner
     wire [15:0] pins_f = (filt & ((pins_in & pf1) | (pins_in & pf2) | (pf1 & pf2))) | (~filt & pins_in);
 
     assign running_o = running;
@@ -241,6 +243,7 @@ module pe_core #(
     wire [3:0]  p_warmed, p_wseen, p_pat;
     wire [4:0]  p_wkey [0:3];
     wire [15:0] p_pt [0:3];
+    wire [3:0]  sn_tx_v, sn_tx_b, sn_rx_v, sn_rx_b;
     // WAIT in RD (docs/ports.md "WAIT")
     wire        wait_rd   = rd_valid && op_rd == OP_WAIT;
     wire        wt_edge   = rd_insn[11];                           // RISE / FALL
@@ -258,6 +261,14 @@ module pe_core #(
     wire        pctl_start_rd = op_rd == OP_PCTL && rd_insn[11:10] == 2'b00 && rd_insn[9:8] != 2'b11;
     wire        pctl_timed_rd = pctl_start_rd && rd_insn[5] && p_start_t[rd_thread];
     wire        pins_timed_rd = op_rd == OP_PINS && rd_insn[9] && rd_insn[11:10] != PINS_INP;
+
+    // CRC units (docs/crc.md): the owner blocks while the unit is still busy in its EX cycle
+    wire [1:0]  crc_busy;
+    wire        crc_acc_rd  = op_rd == OP_CRC || (op_rd == OP_PCTL && rd_insn[11:8] == PCTL_CRCCLR) ||
+                              (op_rd == OP_CSR && rd_insn[7:4] == 4'h4);
+    wire        crc_u_rd    = (op_rd == OP_CRC) ? rd_insn[11] : (op_rd == OP_PCTL) ? rd_insn[0] : rd_insn[3];
+    wire        crc_own_rd  = (crc_u_rd ? hown[3:2] : hown[1:0]) == rd_thread;
+    wire        crc_blk_rd  = crc_acc_rd && crc_own_rd && crc_busy[crc_u_rd];
 
     reg        blk;        // instruction blocks: retried at the thread's next issue
     reg [2:0]  blk_why;
@@ -293,12 +304,14 @@ module pe_core #(
             end
             OP_PCTL: begin
                 if (rd_insn[11:8] >= 4'd10) ill_rd = 1'b1;
+                if (crc_blk_rd) begin blk = 1'b1; blk_why = BLK_CRCBUSY; end
                 if (pctl_start_rd && (p_busy[rd_thread] || p_pstart[rd_thread] ||
                                       (pctl_timed_rd && p_pend[rd_thread]))) begin
                     blk = 1'b1; blk_why = BLK_PORT;
                 end
             end
             OP_MOVG: if (rd_insn[2]) ill_rd = 1'b1;
+            OP_CRC, OP_CSR: if (crc_blk_rd) begin blk = 1'b1; blk_why = BLK_CRCBUSY; end
             OP_BCC: begin
                 case (rd_insn[11:10])
                     BCC_Z:  if (z_rd)  rd_npc = rd_insn[9:0];
@@ -479,6 +492,12 @@ module pe_core #(
     // ------------------------------------------------------------------
     // TSHARE for the EX thread (or the host's thread): owned entries, LEN, min and max gap
     wire       csr_ex = ex_valid && op_ex == OP_CSR;
+    wire        crc_acc_ex = ex_valid && (op_ex == OP_CRC || (op_ex == OP_PCTL && ex_insn[11:8] == PCTL_CRCCLR) ||
+                                          (op_ex == OP_CSR && ex_insn[7:4] == 4'h4));
+    wire        crc_u_ex   = (op_ex == OP_CRC) ? ex_insn[11] : (op_ex == OP_PCTL) ? ex_insn[0] : ex_insn[3];
+    wire        crc_own_ex = (crc_u_ex ? hown[3:2] : hown[1:0]) == ex_thread;
+    wire        crc_ok_ex  = crc_acc_ex && crc_own_ex;
+    wire [15:0] crc_rdv [0:1];
     wire [7:0] csr_a  = csr_ex ? ex_insn[7:0] : h_addr[7:0];
     wire [1:0] csr_t  = csr_ex ? ex_thread : h_thread;
     wire [1:0] ts_thread = csr_t;
@@ -530,7 +549,7 @@ module pe_core #(
     always @(*) begin
         case (csr_a)
             CSR_TID:        csr_rd = {14'd0, csr_t};
-            CSR_TSTAT:      csr_rd = {15'd0, illegal[csr_t]};
+            CSR_TSTAT:      csr_rd = {14'd0, ownerr[csr_t], illegal[csr_t]};
             CSR_TSHARE:     csr_rd = tshare;
             CSR_TIME_LO:    csr_rd = time_r[15:0];
             CSR_TIME_HI:    csr_rd = time_r[31:16];
@@ -546,7 +565,9 @@ module pe_core #(
             CSR_PINOWN_HI:  csr_rd = {4'd0, pinown[27:16]};
             CSR_ODEN:       csr_rd = {8'd0, oden};
             CSR_FILT:       csr_rd = filt;
-            default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] : 16'd0;
+            CSR_HOWN:       csr_rd = {10'd0, hown};
+            default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] :
+                                     (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] : 16'd0;
         endcase
     end
 
@@ -594,7 +615,7 @@ module pe_core #(
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
             mfull_at_rd_ex <= 1'b0; ex_pok <= 1'b0; pinown <= 28'd0;
-            oden <= 8'd0; filt <= 16'd0; pf1 <= 16'd0; pf2 <= 16'd0;
+            oden <= 8'd0; filt <= 16'd0; pf1 <= 16'd0; pf2 <= 16'd0; hown <= 6'd0; ownerr <= 4'd0;
             wb_thread <= 2'd0; wb_rd <= 3'd0; wb_res <= 16'd0; wb_half <= 1'b0;
             running <= 4'd0; step_pend <= 4'd0; blocked <= 4'd0; illegal <= 4'd0; run_refused <= 4'd0;
             fz <= 4'd0; fc <= 4'd0; mfull <= 4'd0; fvalid <= 4'd0;
@@ -667,6 +688,10 @@ module pe_core #(
             if (recv_go) mfull[ex_thread] <= 1'b0;
             if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[0])
                 illegal[ex_thread] <= 1'b0;
+            if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[1])
+                ownerr[ex_thread] <= 1'b0;
+            if (crc_acc_ex && !crc_own_ex) ownerr[ex_thread] <= 1'b1;      // set wins
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_HOWN) hown <= ex_a[5:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ODEN) oden <= ex_a[7:0];
@@ -715,6 +740,7 @@ module pe_core #(
                         if (h_addr[7:0] == CSR_PINOWN_HI) pinown[27:16] <= h_wdata[11:0];
                         if (h_addr[7:0] == CSR_ODEN) oden <= h_wdata[7:0];
                         if (h_addr[7:0] == CSR_FILT) filt <= h_wdata;
+                        if (h_addr[7:0] == CSR_HOWN) hown <= h_wdata[5:0];
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
                             if (any_run) begin
                                 sched_err_run <= 1'b1;               // SC-11
@@ -730,8 +756,9 @@ module pe_core #(
                                     default:        begin tab[41:36] <= h_wdata[5:0]; tab[47:42] <= h_wdata[13:8]; end
                                 endcase
                             end
-                        end else if (h_addr[7:0] == CSR_TSTAT && h_wdata[0]) begin
-                            illegal[h_thread] <= 1'b0;
+                        end else if (h_addr[7:0] == CSR_TSTAT) begin
+                            if (h_wdata[0]) illegal[h_thread] <= 1'b0;
+                            if (h_wdata[1]) ownerr[h_thread] <= 1'b0;
                         end
                     end
                     D_RUN: begin
@@ -848,7 +875,32 @@ module pe_core #(
             .w_fall(rd_insn[10]), .w_ts(rd_insn[8]), .w_clr(wt_clr && rd_thread == gp),
             .w_tsnow(wt_tsnow && rd_thread == gp), .w_to(wt_to && rd_thread == gp),
             .w_armed(p_warmed[gp]), .w_key(p_wkey[gp]), .w_seen(p_wseen[gp]), .pat_ok(p_pat[gp]),
-            .pt_o(p_pt[gp]));
+            .pt_o(p_pt[gp]),
+            .sn_tx_v(sn_tx_v[gp]), .sn_tx_b(sn_tx_b[gp]), .sn_rx_v(sn_rx_v[gp]), .sn_rx_b(sn_rx_b[gp]));
+    end endgenerate
+
+    // ------------------------------------------------------------------
+    // CRC units A (16-bit) and B (32-bit), docs/crc.md
+    // ------------------------------------------------------------------
+    // feed data in feed order: MSB-first feeds rs[n-1] first
+    wire [4:0]  crc_n      = {1'b0, ex_insn[7:4]} + 5'd1;
+    reg  [15:0] ex_rev;
+    integer     ir;
+    always @(*) for (ir = 0; ir < 16; ir = ir + 1) ex_rev[ir] = ex_a[15 - ir];
+    wire [15:0] crc_d      = ex_insn[3] ? (ex_rev >> (5'd16 - crc_n)) : ex_a;
+    wire        h_crcw     = h_csr_wr && h_addr[7:4] == 4'h4;
+    genvar gc;
+    generate for (gc = 0; gc < 2; gc = gc + 1) begin : g_crc
+        wire mine = crc_ok_ex && crc_u_ex == gc;
+        wire t_w  = mine && op_ex == OP_CSR && ex_insn[11];
+        wire h_w  = h_crcw && h_addr[3] == gc;
+        pe_crc #(.W(gc == 0 ? 16 : 32)) u_crc (
+            .clk(clk), .rst(rst),
+            .we(t_w || h_w), .we_host(h_w), .wa(t_w ? ex_insn[2:0] : h_addr[2:0]), .wd(t_w ? ex_a : h_wdata),
+            .clr(mine && op_ex == OP_PCTL),
+            .feed_v(mine && op_ex == OP_CRC), .feed_d(crc_d), .feed_n(crc_n),
+            .sn_tx_v(sn_tx_v), .sn_tx_b(sn_tx_b), .sn_rx_v(sn_rx_v), .sn_rx_b(sn_rx_b),
+            .ra(csr_a[2:0]), .rd(crc_rdv[gc]), .busy_next(crc_busy[gc]));
     end endgenerate
 
     // pin mux: pin j shows its owner's value (the ports hand over pin-space vectors)

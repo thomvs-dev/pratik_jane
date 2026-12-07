@@ -15,6 +15,7 @@ Syntax, one instruction per line, ';' or '#' comments, 'label:' definitions:
   start_tx n | start_rx n | start_txrx n       (append .t for a timed/triggered start)
   stop | flush | setmode imm8 | clrflags imm8 | pctl act, imm8
   wait low|high|rise|fall, pin | waitp       (append .to and/or .ts: wait.to.ts rise, 3)
+  crc u, rs, n | crc.msb u, rs, n | crcclr u  (CRC units, docs/crc.md; n = 1..16)
   .org addr                   .word value
 Registers r0..r7. Numbers: decimal, 0x hex, 0b binary, negative allowed where signed.
 """
@@ -65,7 +66,8 @@ SYSR = {"jr": K.SYS_JR, "gett": K.SYS_GETT, "waitt": K.SYS_WAITT, "recv": K.SYS_
         "pull": K.SYS_PULL}
 PINS = {"setp": K.PINS_SETP, "outp": K.PINS_OUTP, "inp": K.PINS_INP, "setoe": K.PINS_SETOE}
 PCTL = {"start_tx": K.PCTL_START_TX, "start_rx": K.PCTL_START_RX, "start_txrx": K.PCTL_START_TXRX,
-        "stop": K.PCTL_STOP, "flush": K.PCTL_FLUSH, "setmode": K.PCTL_SETMODE, "clrflags": K.PCTL_CLRFLAGS}
+        "stop": K.PCTL_STOP, "flush": K.PCTL_FLUSH, "setmode": K.PCTL_SETMODE, "clrflags": K.PCTL_CLRFLAGS,
+        "crcclr": K.PCTL_CRCCLR}
 
 
 def encode(mn, ops, pc, labels):
@@ -103,6 +105,10 @@ def encode(mn, ops, pc, labels):
             return w | 1 << 7
         cond = {"low": K.WC_LOW, "high": K.WC_HIGH, "rise": K.WC_RISE, "fall": K.WC_FALL}[ops[0]]
         return w | cond << 10 | _chk(_num(ops[1]), 0, 15, "pin")
+    if mn in ("crc", "crc.msb"):
+        u = _chk(_num(ops[0]), 0, 1, "unit")
+        n = _chk(_num(ops[2]), 1, 16, "bits")
+        return K.OP_CRC << 12 | u << 11 | _reg(ops[1]) << 8 | (n - 1) << 4 | (mn == "crc.msb") << 3
     if mn == "pctl":
         return K.OP_PCTL << 12 | _chk(_num(ops[0]), 0, 15, "action") << 8 | _chk(_num(ops[1], labels), 0, 255, "imm8")
     if mn in ("send", "sendnb"):
