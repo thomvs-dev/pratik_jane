@@ -63,7 +63,13 @@ module pe_port (
     // to the pin mux, already in output-pin space: bit j is this port's value for pin Oj
     // (window bit (j - base) mod 16), 0 outside the window
     output wire [15:0] pin_val,
-    output wire [15:0] pin_oe
+    output wire [15:0] pin_oe,
+
+    // bit events for CRC snoop (docs/crc.md "Snoop")
+    output wire        sn_tx_v,
+    output wire        sn_tx_b,
+    output wire        sn_rx_v,
+    output wire        sn_rx_b
 );
 `include "pe_isa.vh"
 
@@ -227,6 +233,17 @@ module pe_port (
     wire [1:0]  st_act  = (fire && pkind == 2'd3) ? pact : pctl_act[1:0];
     wire [4:0]  st_n    = (fire && pkind == 2'd3) ? pval[4:0] : imm_n;
     wire        stop    = stop_cmd;
+
+    // CRC snoop: a new group on the shift pins (load or shift), or an RX sample; not with STOP
+    wire        ld_start = st_now && !(st_act == 2'd1 || edgets) && txn != 2'd0;
+    wire        ld_next  = word_end && tx_act && more_tx && txn != 2'd0;
+    wire        sh_ev    = tx_shift && tx_act && !word_end;
+    wire [15:0] ld_w     = tx_load(tx_head, ld_start ? st_n : nbits, lsb);
+    wire [15:0] sh_w     = (ld_start || ld_next) ? ld_w : tsr_sh;
+    assign sn_tx_v = (ld_start || ld_next || sh_ev) && !stop;
+    assign sn_tx_b = lsb ? sh_w[0] : sh_w[15];
+    assign sn_rx_v = samp_ev && rx_act && !stop;
+    assign sn_rx_b = samp[0];
 
     // CSR-side config write allowed?
     wire cfg_csr = (csr_wa == 4'h0 || csr_wa == 4'h1 || csr_wa == 4'h2 || csr_wa == 4'h3 || csr_wa == 4'h5 ||

@@ -59,6 +59,8 @@ class Port:
         # pending slot: dict(kind, val, act, T, late) or None
         self.pend = None
         self._sets = set()
+        self.sn_tx = None       # CRC snoop bit events of the last end_cycle (docs/crc.md)
+        self.sn_rx = None
 
     # ------------------------------------------------------------ derived config
     @property
@@ -130,6 +132,10 @@ class Port:
     def load_tx(self, word, n):
         return word if self.lsb else (word << (16 - n)) & M16
 
+    def pin0(self):
+        """Window bit 0 of the TX shift register (the bit on the wire)."""
+        return self.tsr & 1 if self.lsb else self.tsr >> 15 & 1
+
     def end_transfer(self):
         self.tx = self.rx = self.wait_edge = False
         self.acc = 0
@@ -150,6 +156,7 @@ class Port:
             self._set('under')
             return
         self.tsr = self.load_tx(self.txf.popleft(), n)
+        self.sn_tx = self.pin0()
         self.tx = True
         self.rx = act == 2
         self.pts = (now + 1) & M16
@@ -157,6 +164,7 @@ class Port:
     # ------------------------------------------------------------ one cycle
     def end_cycle(self, now, pins_in, cmd, wcmd=None, run=True):
         self._sets = set()
+        self.sn_tx = self.sn_rx = None
         win = self.inwin(pins_in)
         cur8 = win & 0xFF
         h1, h2 = self.hist
@@ -195,7 +203,9 @@ class Port:
                 self.hph ^= 1
             else:
                 grp = samp_ev = tx_sh = True
+            word_end = grp and self.done_bits + k >= self.n
             if samp_ev and self.rx:
+                self.sn_rx = samp & 1
                 g = samp & ((1 << k) - 1)
                 if self.lsb:
                     self.rsr = (g << (16 - k) | self.rsr >> k) & M16
@@ -203,6 +213,8 @@ class Port:
                     self.rsr = (self.rsr << k | g) & M16
             if tx_sh and self.tx:
                 self.tsr = (self.tsr >> k if self.lsb else self.tsr << k) & M16
+                if not word_end:
+                    self.sn_tx = self.pin0()
             if grp:
                 self.done_bits += k
                 if self.done_bits >= self.n:
@@ -220,6 +232,7 @@ class Port:
                         more_tx = bool(self.pmode >> 12 & 1) and frame_left
                         if more_tx and tx_len0:
                             self.tsr = self.load_tx(self.txf.popleft(), self.n)
+                            self.sn_tx = self.pin0()
                             self.pts = (now + 1) & M16
                         else:
                             if more_tx and self.frame:
@@ -289,6 +302,7 @@ class Port:
                 else:
                     self.begin(act, clamp_n(imm), now)
             elif act == K.PCTL_STOP:
+                self.sn_tx = self.sn_rx = None          # no snoop event in a STOP cycle
                 self.end_transfer()
                 self.hph = 0
                 self.pend = None

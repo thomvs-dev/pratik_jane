@@ -32,6 +32,7 @@ SEED_OFFSET = int(os.environ.get("LOCKSTEP_SEED_OFFSET", "0"))   # rerun one fai
 CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
+CRC_CSRS = [0x40, 0x41, 0x42, 0x43, 0x44, 0x48, 0x49, 0x4A, 0x4B, 0x4C]
 PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
 
 
@@ -166,7 +167,9 @@ class Bench:
             f = (await self.op(D_REG_RD, thread=t, addr=9))[0]
             st["z"].append(f & 1)
             st["c"].append(f >> 1 & 1)
-            st["ill"].append((await self.op(D_CSR_RD, thread=t, addr=K.CSR_TSTAT))[0] & 1)
+            ts = (await self.op(D_CSR_RD, thread=t, addr=K.CSR_TSTAT))[0]
+            st["ill"].append(ts & 1)
+            st.setdefault("own", []).append(ts >> 1 & 1)
         st["evf"] = (await self.op(D_CSR_RD, addr=K.CSR_EVFLAGS))[0]
         st["mfull"] = (await self.op(D_CSR_RD, addr=K.CSR_MBSTAT))[0]
         st["dmem"] = [(await self.op(D_DMEM_RD, addr=a))[0] for a in range(1024)]
@@ -178,6 +181,10 @@ class Bench:
                 st["port"].append((when - 1, t, a, v))       # value of the cycle before the ack
         st["pinown"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_PINOWN_LO, K.CSR_PINOWN_HI)]
         st["odfl"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_ODEN, K.CSR_FILT)]
+        st["hown"] = (await self.op(D_CSR_RD, addr=K.CSR_HOWN))[0]
+        for a in CRC_CSRS:                    # CRC units keep snooping running ports
+            v, _, when = await self.op(D_CSR_RD, addr=a)
+            st["port"].append((when - 1, None, a, v))
         return st
 
 
@@ -185,14 +192,15 @@ def replay(model, events, end, st=None):
     """Run the model to cycle `end`, applying host events at their RTL cycles. Port CSR
     reads in st["port"] are sampled from the model at the cycle the RTL read them."""
     ev = sorted(events, key=lambda e: e[0])
-    probes = sorted(st["port"]) if st and "port" in st else []
+    probes = sorted(st["port"], key=lambda p: p[0]) if st and "port" in st else []
     model.port_probe = []
     j = 0
     i = 0
     while model.now < end:
         while j < len(probes) and probes[j][0] <= model.now:
             c, t, a, v = probes[j]
-            model.port_probe.append((c, t, a, v, model.ports[t].csr_read(a, 0)))
+            mv = model.ports[t].csr_read(a, 0) if t is not None else model.csr_read(a, 0)
+            model.port_probe.append((c, t, a, v, mv))
             j += 1
         while i < len(ev) and ev[i][0] <= model.now:
             t, kind, arg = ev[i]
@@ -226,14 +234,16 @@ def compare(model, st, rtl_trace, log):
         assert st["pc"][t] == model.pc[t], f"T{t} pc rtl {st['pc'][t]} model {model.pc[t]}"
         assert st["z"][t] == model.z[t] and st["c"][t] == model.c[t], f"T{t} flags"
         assert st["ill"][t] == model.illegal[t], f"T{t} ILLEGAL"
+        assert st["own"][t] == model.ownerr[t], f"T{t} OWNERR"
     assert st["evf"] == model.evf, f"event flags rtl {st['evf']:02x} model {model.evf:02x}"
     assert st["mfull"] == sum(int(f) << i for i, f in enumerate(model.mfull)), "mailbox full bits"
     bad = [a for a in range(1024) if st["dmem"][a] != model.dmem[a]]
     assert not bad, f"DMEM differs at {bad[:8]}"
     for c, t, a, rv, mv in getattr(model, "port_probe", []):
-        assert rv == mv, f"T{t} port CSR {a:#x} at cycle {c}: rtl {rv:#06x} model {mv:#06x}"
+        assert rv == mv, f"T{t} CSR {a:#x} at cycle {c}: rtl {rv:#06x} model {mv:#06x}"
     assert st["pinown"] == [model.pinown & 0xFFFF, model.pinown >> 16], "PINOWN"
     assert st["odfl"] == [model.oden, model.filt], "ODEN / FILT"
+    assert st["hown"] == model.hown, "HOWN"
     log.info("lockstep OK: %d retire records, %d blocked", len(mt), sum(r.blocked for r in model.trace))
 
 
@@ -283,6 +293,8 @@ def port_program(rng, t):
             own |= o << 2 * j
         L += [f"ldi r1, {own & 0xFF}", f"ldih r1, {own >> 8 & 0xFF}", "csrw r1, PINOWN_LO"]
         L += [f"ldi r1, {own >> 16 & 0xFF}", f"ldih r1, {own >> 24 & 0xFF}", "csrw r1, PINOWN_HI"]
+        # CRC A to thread 0 or 2, B to 1 or 3: threads mostly use unit t & 1 (see op 17/18)
+        L += [f"ldi r1, {rng.choice([0, 2]) | rng.choice([1, 3]) << 2}", "csrw r1, HOWN"]
     L.append("top:")
 
     def lit(reg, v):
@@ -308,7 +320,7 @@ def port_program(rng, t):
         return out
 
     def op():
-        c = rng.randrange(17)
+        c = rng.randrange(20)
         n = rng.randint(1, 16)
         if c == 0:
             return lit("r2", rng.getrandbits(16)) + [rng.choice(["push r2", "pushnb r2", "pushnb r2"])]
@@ -355,6 +367,27 @@ def port_program(rng, t):
                     rng.choice(["waitp.to", "waitp.to.ts"]), "getts r6", f"st r6, [r0+{rng.randrange(64)}]"])
         if c == 16:
             return lit("r1", rng.getrandbits(16)) + [rng.choice(["csrw r1, ODEN", "csrw r1, FILT"])]
+        if c == 17:          # CRC unit config (docs/crc.md), sometimes snooping a port
+            u = t & 1 if rng.random() < 0.85 else rng.randrange(2)
+            pre = "CRCB_" if u else "CRCA_"
+            cfgv = (rng.randrange(32) | rng.getrandbits(2) << 5 | (rng.random() < 0.4) << 7 |
+                    rng.getrandbits(3) << 8 | rng.choice([0, 0, 1, 3]) << 11)
+            return (lit("r1", cfgv) + [f"csrw r1, {pre}CFG"] + lit("r1", rng.getrandbits(16)) +
+                    [f"csrw r1, {pre}POLY_LO"] + lit("r1", rng.getrandbits(16)) +
+                    [f"csrw r1, {pre}{rng.choice(['POLY_HI', 'VAL_HI', 'VAL_LO'])}", f"crcclr {u}"])
+        if c == 18:          # CRC feeds, often back to back (CRCBUSY), then read the value
+            u = t & 1 if rng.random() < 0.85 else rng.randrange(2)
+            out = []
+            for _ in range(rng.randint(1, 3)):
+                out += lit("r2", rng.getrandbits(16)) + [f"{rng.choice(['crc', 'crc.msb'])} {u}, r2, {rng.randint(1, 16)}"]
+            if rng.random() < 0.3:
+                out.insert(len(out) - 1, f"crc {u}, r2, {rng.randint(9, 16)}")
+            reg = rng.choice(["VAL_LO", "VAL_HI", "CFG"])
+            return out + [f"csrr r5, CRC{'B' if u else 'A'}_{reg}", f"st r5, [r0+{rng.randrange(64)}]"]
+        if c == 19:          # helper ownership and OWNERR
+            if rng.random() < 0.25:
+                return [f"ldi r1, {rng.getrandbits(6)}", "csrw r1, HOWN"]
+            return ["csrr r5, TSTAT", f"st r5, [r0+{rng.randrange(64)}]", "ldi r1, 2", "csrw r1, TSTAT"]
         return ["pull r4", f"st r4, [r0+{rng.randrange(64)}]"] if rng.random() < 0.3 else ["nop"]
 
     for _ in range(rng.randint(1, 3)):

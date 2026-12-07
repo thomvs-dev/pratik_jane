@@ -17,14 +17,15 @@ from test_core import (D_CSR_RD, D_CSR_WR, D_REG_WR, Bench, K, Model, assemble, 
 PSTAT_BUSY = 1 << 6
 
 
-async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ahead=None, on_run=None, loop=False):
+async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ahead=None, on_run=None, loop=False,
+                   table=None, clock=True):
     """Assemble one program per thread (thread t at bases[t]), run, lockstep-check, return
     (bench, model, state)."""
     b = Bench(dut, stim)
     if loop:                                     # I0-I7 = O0-O7 two cycles earlier
         base_stim = stim or (lambda n: 0)
         b.pins = loopback(base_stim, b.outs)
-    await b.start()
+    await b.start(clock=clock)
     imem = [0] * 1024
     bases = bases or [t * 256 for t in range(len(srcs))]
     for src, base in zip(srcs, bases):
@@ -50,6 +51,8 @@ async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ah
     for t, a, v in host_csrs:
         await b.op(D_CSR_WR, thread=t, addr=a, wdata=v)
         b.events.append((None, "csr", (t, a, v)))
+    if table:
+        await b.load_table(*table)
     if on_run:
         on_run(await b.now())
     await b.run((1 << len(srcs)) - 1)

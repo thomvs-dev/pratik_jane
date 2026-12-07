@@ -26,6 +26,7 @@ An instruction issued (IF) in cycle c is in RD in c+1 and EX in c+2.
 from dataclasses import dataclass, field
 import pe_consts as K
 from pe_port import Port
+from pe_crc import Crc
 
 M16 = 0xFFFF
 
@@ -86,6 +87,10 @@ class Model:
     pf1: int = 0               # raw pins_in one and two cycles ago
     pf2: int = 0
     _glob_w: dict = field(default_factory=dict)
+    crcs: list = field(default_factory=lambda: [Crc(16), Crc(32)])   # R6 units A and B
+    hown: int = 0              # helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU
+    ownerr: list = field(default_factory=lambda: [0] * 4)
+    _crc_ops: list = field(default_factory=lambda: [None, None])
 
     # ------------------------------------------------------------ scheduler
     def entry(self, n):
@@ -160,6 +165,8 @@ class Model:
         pins = self._pins()
         port_cmd = [None] * 4
         wait_cmd = [None] * 4
+        self._crc_ops = [dict(writes=[], clr=False, feed=None, host=False) for _ in range(2)]
+        ownerr_set = None
 
         # ---- EX phase: instruction issued in n-2
         if self.ex_stage:
@@ -175,7 +182,15 @@ class Model:
                 elif sub == K.SYS_RECV and ex.get("recv"):
                     mb_clears.append(t)
             elif op == K.OP_CSR and not insn >> 11 & 1:
-                self.regs[t][insn >> 8 & 7] = self.csr_read(insn & 0xFF, t)
+                self.regs[t][insn >> 8 & 7] = self.csr_read(insn & 0xFF, t, thread_access=True)
+            if self.crc_access(insn) is not None:
+                u = self.crc_access(insn)
+                if not self.crc_owner(u, t):
+                    ownerr_set = t
+                else:
+                    self.crc_ex(t, insn, u)
+            elif op == K.OP_CSR and insn >> 11 & 1 and (insn & 0xFF) == K.CSR_TSTAT and self.regs[t][insn >> 8 & 7] & 2:
+                self.ownerr[t] = 0
             port_cmd[t] = self.port_ex(t, insn, ex, pins)
 
         # ---- RD phase: instruction issued in n-1
@@ -211,6 +226,13 @@ class Model:
             self.pin_hook[n] = self.pin_trace[-1][1]
         for t in range(4):
             self.ports[t].end_cycle(n, pins, port_cmd[t], wait_cmd[t], self.running[t])
+        tx_ev = [p.sn_tx for p in self.ports]
+        rx_ev = [p.sn_rx for p in self.ports]
+        for u, c in enumerate(self.crcs):
+            o = self._crc_ops[u]
+            c.end_cycle(o["writes"], o["clr"], o["feed"], o["host"], c.snoop_select(tx_ev, rx_ev))
+        if ownerr_set is not None:
+            self.ownerr[ownerr_set] = 1
         if self._pinown_w is not None:
             self.pinown, self._pinown_w = self._pinown_w, None
         for name, v in self._glob_w.items():
@@ -254,6 +276,11 @@ class Model:
         seq = (pc + 1) & 0x3FF
         npc = seq
         extra = {}
+
+        u = self.crc_access(insn)            # CRCBUSY (docs/crc.md): owner only
+        if u is not None and self.crc_owner(u, t) and self.crcs[u].busy_next():
+            self.pc[t] = pc
+            return True, K.BLK_CRCBUSY, extra
 
         def setf(z=None, c=None):
             if z is not None:
@@ -415,7 +442,6 @@ class Model:
             extra["wcmd"] = dict(clr=True, to=not ok, tsnow=ok and bool(ts) and (pat or not edge))
             if to:
                 setf(c=not ok)
-        # CRC: no-op until R6
         self.pc[t] = npc
         return False, K.BLK_NONE, extra
 
@@ -464,12 +490,17 @@ class Model:
         cur = (self.now + 1 - self.idx0) % self.length
         return cnt[3] << 14 | cnt[2] << 12 | cnt[1] << 10 | cnt[0] << 8 | cur << 5 | bad << 2 | err
 
-    def csr_read(self, a, t):
+    def csr_read(self, a, t, thread_access=False):
         n = self.now
         tab = self.tab
+        if a >> 4 == 4:
+            if thread_access and not self.crc_owner(a >> 3 & 1, t):
+                return 0
+            return self.crcs[a >> 3 & 1].csr_read(a & 7)
         return {
             K.CSR_TID: t,
-            K.CSR_TSTAT: self.illegal[t],
+            K.CSR_TSTAT: self.ownerr[t] << 1 | self.illegal[t],
+            K.CSR_HOWN: self.hown,
             K.CSR_TSHARE: self.tshare(t),
             K.CSR_TIME_LO: n & M16,
             K.CSR_TIME_HI: n >> 16 & M16,
@@ -530,7 +561,37 @@ class Model:
                 self._glob_w["oden"] = v & 0xFF
             elif a == K.CSR_FILT:
                 self._glob_w["filt"] = v
+            elif a == K.CSR_HOWN:
+                self._glob_w["hown"] = v & 0x3F
         return None
+
+    # ------------------------------------------------------------ CRC units (docs/crc.md)
+    @staticmethod
+    def crc_access(insn):
+        """Unit number if insn is a CRC unit access (CRC, CRCCLR, CSR 0x40-0x4F), else None."""
+        op = insn >> 12
+        if op == K.OP_CRC:
+            return insn >> 11 & 1
+        if op == K.OP_PCTL and (insn >> 8 & 15) == K.PCTL_CRCCLR:
+            return insn & 1
+        if op == K.OP_CSR and (insn & 0xF0) == 0x40:
+            return insn >> 3 & 1
+        return None
+
+    def crc_owner(self, u, t):
+        return (self.hown >> 2 * u & 3) == t
+
+    def crc_ex(self, t, insn, u):
+        """EX-stage work of an owner's CRC access: record it for the end of the cycle."""
+        op, o = insn >> 12, self._crc_ops[u]
+        if op == K.OP_CRC:
+            v, n = self.regs[t][insn >> 8 & 7], (insn >> 4 & 15) + 1
+            order = range(n - 1, -1, -1) if insn >> 3 & 1 else range(n)
+            o["feed"] = [v >> i & 1 for i in order]
+        elif op == K.OP_PCTL:
+            o["clr"] = True
+        elif insn >> 11 & 1:
+            o["writes"].append((insn & 7, self.regs[t][insn >> 8 & 7]))
 
     def pin_outputs(self):
         outs = [p.outputs() for p in self.ports]
@@ -560,3 +621,13 @@ class Model:
             self.oden = v & 0xFF
         elif a == K.CSR_FILT:
             self.filt = v
+        elif a == K.CSR_HOWN:
+            self.hown = v & 0x3F
+        elif a >> 4 == 4:
+            c = self.crcs[a >> 3 & 1]
+            c.end_cycle([(a & 7, v)], False, None, True, c.sq)   # no snoop while nothing runs
+        elif a == K.CSR_TSTAT:
+            if v & 1:
+                self.illegal[t] = 0
+            if v & 2:
+                self.ownerr[t] = 0
