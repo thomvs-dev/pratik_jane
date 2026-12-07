@@ -35,3 +35,24 @@ Fix: src/macros/ holds the PDK LEF with the strip notched over each split
 column (tools/sram_lef_notch.py), and config.json points MACROS.lef at it. GDS,
 lib and Verilog views still come from the PDK. Re-run the notch script if the
 PDK version changes.
+
+## 2026-12-07: R3 timed ports
+
+- One `pe_port` per thread (docs/ports.md is the contract). Model `model/pe_port.py` runs in
+  lockstep with the RTL; pins are compared every cycle.
+- test/test_ports.py holds directed oracle tests written from docs/ports.md (divider for all 16
+  fractions, timed distances incl. d = 0, 32767, 32768, timed slot blocking, FIFO frames, RX
+  resync + majority, windows/ownership). Six seeded RTL mutations (tick compare, resync phase,
+  LATE at d = 0, majority bypass, frame underflow, overflow) are all caught; before these tests
+  random lockstep missed four of them because the model shared the same mistakes by construction.
+- Host SPI bug found by the UART test: the byte counter saturated at 31, so a WR_IMEM/WR_DMEM
+  burst silently stopped writing after 14 words. Now it alternates 30/31 so the parity used for
+  streaming stays right; test_memories has a 40-word burst.
+- Area (yosys, slow lib, pre-layout): pe_port 49.4k um2 each (4 of them ~198k), pe_core 167k,
+  host_spi 21.8k; total std cells 387k um2 (was 160k). Place + resize: 598k um2 incl. macros at
+  50% utilisation, slow corner at 18 ns worst +0.92 ns (MET, IMEM enable path).
+- Routing: the first R3 gds run failed in detailed routing (GRT: Metal3 115%, total 84.5% vs
+  20.6% on main; Metal3 is the only horizontal routing layer on this process). Fixes so far:
+  async-reset flops (no tie cell + reset gating per flop), pin-space pin mux (ports rotate their
+  own window), GRT_ADJUSTMENT 0.1, and two trims Thomas approved on 2026-12-07: FIFOs 2 x 16 and
+  output window base on 4-pin boundaries. yosys (slow lib, flat): 364k -> 320k um2.

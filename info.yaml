@@ -22,6 +22,7 @@ project:
     - "host_spi.v"
     - "pe_core.v"
     - "pe_sched.v"
+    - "pe_port.v"
     - "sram_wrap.v"
     - "sram_bb.v"
 

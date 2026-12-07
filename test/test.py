@@ -8,7 +8,7 @@ from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, with_timeout
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "model"))
 import pe_consts as K  # noqa: E402
@@ -102,6 +102,10 @@ async def test_memories(dut):
     assert await h.rd_mem(K.HC_RD_IMEM, 0x101, len(words)) == words
     await h.wr_mem(K.HC_WR_DMEM, 0x3FE, words[:2])
     assert await h.rd_mem(K.HC_RD_DMEM, 0x3FE, 2) == words[:2]
+    # long bursts: the byte counter must keep its parity past byte 31
+    burst = [(0x9E37 * i + 0x1234) & 0xFFFF for i in range(40)]
+    await h.wr_mem(K.HC_WR_IMEM, 0x200, burst)
+    assert await h.rd_mem(K.HC_RD_IMEM, 0x200, len(burst)) == burst
 
 
 @cocotb.test()
@@ -168,3 +172,98 @@ async def test_mailbox(dut):
     await ClockCycles(dut.clk, 100)
     rx = await h.xfer([K.HC_MBOX_RD, 0, 0, 0, 0, 0])
     assert rx[3] == 1 and (rx[4] << 8 | rx[5]) == 0x1235, rx
+
+
+UART_BAUD = 921600      # 50 MHz / 921600 = 54.25 cycles: PDIV 54, PFRAC 4 (fractional divider)
+
+
+@cocotb.test()
+async def test_uart(dut):
+    """R3 UART firmware on the port engine at 921600 baud, checked with cocotbext-uart.
+    Thread 0 sends 12 bytes from DMEM on uio[0]; thread 1 receives 12 bytes on ui[0] with
+    start-edge resync and majority-3, and stores them in DMEM."""
+    from cocotbext.uart import UartSink, UartSource
+    h = await start(dut)
+    tx_msg = list(b"Hello R3\n") + [0x00, 0xFF, 0x55]
+    rx_msg = list(b"rx ok ") + [0x00, 0xFF, 0xA5, 0x5A, 0x81, 0x7E]
+    pm_tx = K.PM_SHIFT | 1 << 3 | 1 << 14
+    pm_rx = K.PM_SHIFT | 1 << 3 | 1 << 9 | 1 << 10 | 1 << 13 | 1 << 14
+    prog = assemble(f"""
+        ldi r1, 0x10                    ; thread 0: UART TX on O0 = uio[0]
+        csrw r1, POUTWIN
+        ldi r1, {pm_tx & 0xFF}
+        ldih r1, {pm_tx >> 8}
+        csrw r1, PMODE
+        ldi r1, 54
+        csrw r1, PDIV
+        ldi r1, 4
+        csrw r1, PFRAC
+        setoe 1
+        ldi r3, 0
+        ldih r3, 1                      ; message at DMEM 0x100
+        ldi r5, {len(tx_msg)}
+    tl: ld r2, [r3+0]
+        add r2, r2, r2                  ; start bit 0 below the data
+        bset r2, 9                      ; stop bit
+        push r2
+        start_tx 10                     ; blocks while the previous frame is still going
+        addi r3, r3, 1
+        djnz r5, tl
+    tw: csrr r6, PSTAT
+        btst r6, 6
+        bnz tw
+        halt
+
+        .org 0x80
+        ldi r1, 0x18                    ; thread 1: UART RX on I8 = ui[0]
+        csrw r1, PINWIN
+        ldi r1, {pm_rx & 0xFF}
+        ldih r1, {pm_rx >> 8}
+        csrw r1, PMODE
+        ldi r1, 54
+        csrw r1, PDIV
+        ldi r1, 4
+        csrw r1, PFRAC
+        ldi r3, 0
+        ldih r3, 2                      ; received bytes to DMEM 0x200
+        ldi r5, {len(rx_msg)}
+        ldi r6, 0xFF
+        start_rx 10                     ; unlimited frame, autopush, resync on every start bit
+    rl: pull r4
+        st r4, [r3+0x20]                ; raw 10-bit frame to 0x220
+        srli r4, 1
+        and r4, r4, r6
+        st r4, [r3+0]
+        addi r3, r3, 1
+        djnz r5, rl
+        stop
+        halt
+    """)
+    await h.wr_mem(K.HC_WR_IMEM, 0, [prog.get(a, 0) for a in range(max(prog) + 1)])
+    await h.wr_mem(K.HC_WR_DMEM, 0x100, tx_msg)
+    words = [prog.get(a, 0) for a in range(max(prog) + 1)]
+    back = await h.rd_mem(K.HC_RD_IMEM, 0, len(words))
+    assert back == words, [(a, hex(w), hex(r)) for a, (w, r) in enumerate(zip(words, back)) if w != r][:8]
+    await h.xfer([K.HC_SET_PC, 1, 0, 0x80])
+    await h.xfer([K.HC_SET_PC, 0, 0, 0])
+    sink = UartSink(dut.uart_tx, baud=UART_BAUD, bits=8)
+    source = UartSource(dut.uart_rx, baud=UART_BAUD, bits=8)
+    await h.xfer([K.HC_RUN, 0x3])
+    await source.write(bytes(rx_msg))
+    await with_timeout(source.wait(), 400, "us")
+    await ClockCycles(dut.clk, 2000)
+    got = bytes(sink.read_nowait(sink.count()))
+    if got != bytes(tx_msg):
+        st = await h.xfer([K.HC_STATUS, 0, 0, 0, 0, 0])
+        dut._log.info(f"status {st} pc0 {await h.rd_thread(0, 8):#x} pc1 {await h.rd_thread(1, 8):#x} "
+                      f"pstat0 {await h.rd_csr(0, K.CSR_PSTAT):#x} pstat1 {await h.rd_csr(1, K.CSR_PSTAT):#x} "
+                      f"rx {await h.rd_mem(K.HC_RD_DMEM, 0x200, len(rx_msg))}")
+    assert got == bytes(tx_msg), got
+    await ClockCycles(dut.clk, 200)
+    st = await h.xfer([K.HC_STATUS, 0, 0, 0, 0, 0])
+    assert st[5] & 0x3 == 0, f"both threads should have halted, status {st}"
+    assert await h.rd_mem(K.HC_RD_DMEM, 0x200, len(rx_msg)) == rx_msg
+    raw = await h.rd_mem(K.HC_RD_DMEM, 0x220, len(rx_msg))
+    assert all(w == (0x200 | b << 1) for w, b in zip(raw, rx_msg)), "start 0 and stop 1 in every frame"
+    pstat = await h.rd_csr(1, K.CSR_PSTAT)
+    assert pstat >> 8 & 0x7F == 0, f"no sticky errors on the RX port, PSTAT {pstat:#x}"

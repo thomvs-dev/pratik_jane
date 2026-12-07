@@ -19,9 +19,13 @@ An instruction issued (IF) in cycle c is in RD in c+1 and EX in c+2.
   in RD (c+1); SEV, CEV, the RECV mailbox clear, GETT and CSR reads in EX (c+2).
   Flag updates at the end of a cycle: set wins over clear (SC-10).
 * WAITT compares TIME in the RD cycle.
+* Ports (model/pe_port.py, docs/ports.md): block decisions in RD from the port state at
+  the start of the cycle; port commands and port reads in EX; every port change at the
+  end of the cycle. pin_trace holds (cycle, pins_out, pins_oe) for every cycle.
 """
 from dataclasses import dataclass, field
 import pe_consts as K
+from pe_port import Port
 
 M16 = 0xFFFF
 
@@ -71,6 +75,12 @@ class Model:
     rd_stage: tuple = None     # issued in now-1
     ex_stage: tuple = None     # (thread, insn, pc, extra) in EX in cycle now
     trace: list = field(default_factory=list)
+    ports: list = field(default_factory=lambda: [Port() for _ in range(4)])
+    pinown: int = 0
+    pins_in: object = None     # callable cycle -> 16-bit input space value (None = all 0)
+    pin_trace: list = field(default_factory=list)
+    _pinown_w: object = None
+    pin_hook: object = None    # optional dict cycle -> pins_out, filled every cycle (loopback)
 
     # ------------------------------------------------------------ scheduler
     def entry(self, n):
@@ -141,6 +151,8 @@ class Model:
         n = self.now
         ev_set = ev_clr = 0
         mb_writes, mb_clears = [], []
+        pins = self.pins_in(n) if self.pins_in else 0
+        port_cmd = [None] * 4
 
         # ---- EX phase: instruction issued in n-2
         if self.ex_stage:
@@ -157,6 +169,7 @@ class Model:
                     mb_clears.append(t)
             elif op == K.OP_CSR and not insn >> 11 & 1:
                 self.regs[t][insn >> 8 & 7] = self.csr_read(insn & 0xFF, t)
+            port_cmd[t] = self.port_ex(t, insn, ex, pins)
 
         # ---- RD phase: instruction issued in n-1
         halting = set()
@@ -183,6 +196,15 @@ class Model:
             if not borrowed and not self.running[th] and self.step_pend[th]:
                 self.step_pend[th] = False
             nxt_if = (th, slot, borrowed, None)
+
+        # ---- pins of cycle n, then end-of-cycle port updates
+        self.pin_trace.append((n,) + self.pin_outputs())
+        if self.pin_hook is not None:
+            self.pin_hook[n] = self.pin_trace[-1][1]
+        for t in range(4):
+            self.ports[t].end_cycle(n, pins, port_cmd[t])
+        if self._pinown_w is not None:
+            self.pinown, self._pinown_w = self._pinown_w, None
 
         # ---- end of cycle n: shared-state updates
         for t in halting:
@@ -262,6 +284,15 @@ class Model:
                     extra["recv"] = True
                     if nb:
                         setf(c=0)
+            elif sub in (K.SYS_PUSH, K.SYS_PULL):
+                st = self.ports[t].status()
+                ok = not (st["tx_full"] if sub == K.SYS_PUSH else st["rx_empty"])
+                if not ok and not nb:
+                    self.pc[t] = pc
+                    return True, K.BLK_PORT, extra
+                extra["pok"] = ok
+                if nb:
+                    setf(c=not ok)
             elif sub == K.SYS_MATCH:                # HAS_MATCH = 0 (SC-17)
                 r[a3] = 0
                 setf(z=1)
@@ -337,7 +368,21 @@ class Model:
             if insn >> 11 & 1:
                 if (insn & 0xFF) == K.CSR_TSTAT and r[insn >> 8 & 7] & 1:
                     self.illegal[t] = 0
-        # WAIT, PINS, PCTL, CRC: no-ops until R3/R6
+        elif op == K.OP_PINS:
+            if insn >> 9 & 1 and (insn >> 10 & 3) != K.PINS_INP and self.ports[t].status()["pend"]:
+                self.pc[t] = pc
+                return True, K.BLK_PORT, extra
+        elif op == K.OP_PCTL:
+            act, imm = insn >> 8 & 15, insn & 0xFF
+            if act >= 10:
+                self.illegal[t] = 1
+            if act in (K.PCTL_START_TX, K.PCTL_START_RX, K.PCTL_START_TXRX):
+                st = self.ports[t].status()
+                timed = imm >> 5 & 1 and st["start_at_t"]
+                if st["busy"] or st["pend_start"] or (timed and st["pend"]):
+                    self.pc[t] = pc
+                    return True, K.BLK_PORT, extra
+        # WAIT and CRC: no-ops until R4/R6
         self.pc[t] = npc
         return False, K.BLK_NONE, extra
 
@@ -403,4 +448,66 @@ class Model:
             K.CSR_SCHED_TAB2: tab[5] << 8 | tab[4],
             K.CSR_SCHED_TAB3: tab[7] << 8 | tab[6],
             K.CSR_SCHED_STAT: self.sched_stat(),
-        }.get(a, 0)
+            K.CSR_PINOWN_LO: self.pinown & M16,
+            K.CSR_PINOWN_HI: self.pinown >> 16 & 0xFFF,
+        }.get(a, self.ports[t].csr_read(a, self._pins()) if a >> 4 == 2 else 0)
+
+    # ------------------------------------------------------------ ports
+    def _pins(self):
+        return self.pins_in(self.now) if self.pins_in else 0
+
+    def port_ex(self, t, insn, ex, pins):
+        """EX-stage port work of thread t in this cycle: register reads now, the command
+        for the end of the cycle returned."""
+        op, sub, r = insn >> 12, insn >> 8 & 15, self.regs[t]
+        p = self.ports[t]
+        if op == K.OP_SYS:
+            if sub == K.SYS_GETTS:
+                r[insn & 7] = p.pts
+            elif sub == K.SYS_SETPT:
+                return dict(kind="setpt", val=r[insn & 7])
+            elif sub == K.SYS_PUSH and ex.get("pok"):
+                return dict(kind="push", val=r[insn & 7])
+            elif sub == K.SYS_PULL and ex.get("pok"):
+                r[insn & 7] = p.pull_head()
+                return dict(kind="pull")
+        elif op == K.OP_PINS:
+            pk = insn >> 10 & 3
+            if pk == K.PINS_INP:
+                r[insn & 7] = p.inwin(pins)
+                return None
+            val = r[insn & 7] if pk == K.PINS_OUTP else insn & 0xFF
+            return dict(kind="pins", pk=pk, timed=bool(insn >> 9 & 1), val=val)
+        elif op == K.OP_PCTL:
+            return dict(kind="pctl", act=insn >> 8 & 15, imm=insn & 0xFF)
+        elif op == K.OP_CSR and insn >> 11 & 1:
+            a, v = insn & 0xFF, r[insn >> 8 & 7]
+            if a >> 4 == 2:
+                return dict(kind="csrw", addr=a, val=v)
+            if a == K.CSR_PINOWN_LO:
+                self._pinown_w = (self.pinown & ~M16) | v
+            elif a == K.CSR_PINOWN_HI:
+                self._pinown_w = (self.pinown & M16) | (v & 0xFFF) << 16
+        return None
+
+    def pin_outputs(self):
+        outs = [p.outputs() for p in self.ports]
+        po = oe = 0
+        for j in range(14):
+            val, en, base, cnt = outs[self.pinown >> 2 * j & 3]
+            b = (j - base) % 16
+            if b < cnt:
+                po |= (val >> b & 1) << j
+                oe |= (en >> b & 1) << j
+        return po, oe
+
+    def host_csr_write(self, t, a, v):
+        """Host CSR write that the RTL acknowledged in this cycle (applied before it)."""
+        if a >> 4 == 2:
+            p = self.ports[t]
+            p._sets = set()
+            p.csr_write(a, v, p.busy)
+        elif a == K.CSR_PINOWN_LO:
+            self.pinown = (self.pinown & ~M16) | v
+        elif a == K.CSR_PINOWN_HI:
+            self.pinown = (self.pinown & M16) | (v & 0xFFF) << 16

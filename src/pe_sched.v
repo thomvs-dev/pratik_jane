@@ -39,9 +39,10 @@ module pe_sched #(
     reg  [2:0] idx;
     wire [2:0] idx_nx = (idx == len_m1) ? 3'd0 : idx + 3'd1;   // entry of cycle x+2
 
-    always @(posedge clk) begin
-        if (rst || restart) idx <= 3'd0;
-        else                idx <= idx_nx;
+    always @(posedge clk or posedge rst) begin
+        if (rst)          idx <= 3'd0;
+        else if (restart) idx <= 3'd0;
+        else              idx <= idx_nx;
     end
     assign n_slot  = idx;
     assign cur_idx = idx;

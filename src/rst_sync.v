@@ -1,5 +1,6 @@
 // rst_sync: asynchronous assert, synchronous deassert (design rule 2).
-// Output is active-high so the rest of the design uses a plain synchronous reset.
+// Output is active-high; the rest of the design uses it as an asynchronous reset (it is
+// released synchronously here), which maps to the reset pin of the IHP flops.
 `default_nettype none
 module rst_sync (
     input  wire clk,

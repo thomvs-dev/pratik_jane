@@ -13,6 +13,8 @@ module tb_core ();
   wire [15:0] h_rdata;
   wire [3:0] running;
   wire       attn;
+  reg  [15:0] pins_in = 0;
+  wire [13:0] pins_out, pins_oe;
   wire       t_valid, t_blocked, t_borrowed;
   wire [1:0] t_thread;
   wire [9:0] t_pc;
@@ -30,6 +32,7 @@ module tb_core ();
       .dmem_men(dm_men), .dmem_wen(dm_wen), .dmem_addr(dm_addr), .dmem_din(dm_din), .dmem_bm(dm_bm), .dmem_dout(dm_dout),
       .h_req(h_req), .h_cmd(h_cmd), .h_thread(h_thread), .h_addr(h_addr), .h_wdata(h_wdata),
       .h_ack(h_ack), .h_err(h_err), .h_rdata(h_rdata), .running_o(running), .attn(attn),
+      .pins_in(pins_in), .pins_out(pins_out), .pins_oe(pins_oe),
       .t_valid(t_valid), .t_thread(t_thread), .t_pc(t_pc), .t_insn(t_insn), .t_blocked(t_blocked),
       .t_slot(t_slot), .t_borrowed(t_borrowed), .t_cycle(t_cycle));
 

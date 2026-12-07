@@ -4,7 +4,7 @@ An open-source, reprogrammable protocol emulator for the Jane Street protocol em
 
 The chip is a small multithreaded CPU whose instruction set and I/O ports are built for reading pins, writing pins and hitting exact timing. UART, SPI and I2C are firmware, not fixed logic. Low-speed USB and 10BASE-T transmit are stretch goals.
 
-> **Status (6 Dec 2026):** first RTL is in: the v3 core with the programmable slot table, the host SPI interface and both SRAM macros, with a cycle-level model and lockstep tests. Timed ports, CRC, LCU and the logic analyzer come next. Die is now **8x4**, constrained at 15 ns (see [docs/timing.md](docs/timing.md)). The architecture below is v2; v3 changes are in the project docs.
+> **Status (7 Dec 2026):** the v3 core with the programmable slot table, the host SPI interface and both SRAM macros, plus (R3) the timed port engine: one port per thread with GPIO and shift modes, a fractional baud divider, TX/RX FIFOs and timed pin/start operations ([docs/ports.md](docs/ports.md)). UART TX and RX run as firmware at 921600 baud in the top-level tests. A cycle-level model runs in lockstep with the RTL. CRC, LCU and the logic analyzer come next. Die is **8x4**, signed off at 18 ns / 55.6 MHz at all corners (see [docs/timing.md](docs/timing.md)). The architecture below is v2; v3 changes are in the project docs.
 
 This README holds the architecture (v2) and the plan. Numbers marked *estimate* are not measured. They need a real synthesis run to confirm.
 
@@ -170,7 +170,7 @@ A global 32-bit `TIME` counter counts core cycles. Ports compare against `TIME[1
 | `PTS` (read-only) | Last timestamp: start edge, EOP, `WAIT TS`, every transfer. |
 | `PSTAT` | FIFO levels, BUSY, LATE, UNDERFLOW, OVERFLOW, EOP, STUFFERR, TIMEOUT. Sticky, write-1-to-clear. |
 
-Each port has 16-bit TX and RX shift registers, 4-deep x 16 TX and RX FIFOs, a 20-bit phase accumulator, a pending timed-op slot and a timestamp register.
+Each port has 16-bit TX and RX shift registers, 2-deep x 16 TX and RX FIFOs, a 20-bit phase accumulator, a pending timed-op slot and a timestamp register.
 
 ## 9. Helpers, events and mailboxes
 

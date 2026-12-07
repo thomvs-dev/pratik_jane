@@ -114,6 +114,11 @@
 
   "GRT_ALLOW_CONGESTION": 1,
 
+  "//": "Global-route derating (default 0.3). This process routes on Metal2-4 only, so Metal3 is the",
+  "//": "only horizontal layer; with 30% derating the R3 design showed 98-115% GRT demand on Metal3",
+  "//": "while using ~65-75% of the real tracks. 0.1 lets GRT finish and leaves DRT to use the tracks.",
+  "GRT_ADJUSTMENT": 0.1,
+
   "FP_IO_HLENGTH": 2,
   "FP_IO_VLENGTH": 2,
 

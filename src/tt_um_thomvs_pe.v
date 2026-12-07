@@ -1,7 +1,8 @@
 // tt_um_thomvs_pe: Tiny Tapeout top for the protocol emulator (v3).
 // Pin map (README section 12): ui[5] HOST_SCK, ui[6] HOST_CS_n, ui[7] HOST_MOSI,
-// uo[7] HOST_MISO, uo[6] ATTN. Ports, pin layer and LA arrive in R3/R4/R7; until then
-// the protocol pins are driven low and every bidirectional pin is an input.
+// uo[7] HOST_MISO, uo[6] ATTN. Protocol pins (docs/ports.md): outputs O0-O7 = uio[0:7],
+// O8-O13 = uo[0:5]; inputs I0-I7 = uio_in, I8-I12 = ui[0:4], I13-I15 = host SCK/CS_n/MOSI.
+// Every pad output comes from a flop; inputs pass a 2-flop synchroniser.
 `default_nettype none
 
 module tt_um_thomvs_pe #(
@@ -36,6 +37,14 @@ module tt_um_thomvs_pe #(
     wire [31:0] im_din, im_bm, im_dout, dm_din, dm_bm, dm_dout;
     wire [3:0]  running;
     wire        attn;
+    wire [13:0] pins_out, pins_oe;
+
+    // input space I0-I15 (docs/ports.md) through a 2-flop synchroniser
+    reg  [15:0] pin_s1, pins_in;
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin pin_s1 <= 16'd0; pins_in <= 16'd0; end
+        else begin pin_s1 <= {ui_in[7:5], ui_in[4:0], uio_in}; pins_in <= pin_s1; end
+    end
 
     pe_core u_core (
         .clk(clk), .rst(rst),
@@ -43,7 +52,8 @@ module tt_um_thomvs_pe #(
         .dmem_men(dm_men), .dmem_wen(dm_wen), .dmem_addr(dm_addr), .dmem_din(dm_din), .dmem_bm(dm_bm), .dmem_dout(dm_dout),
         .h_req(h_req), .h_cmd(h_cmd), .h_thread(h_thread), .h_addr(h_addr), .h_wdata(h_wdata),
         .h_ack(h_ack), .h_err(h_err), .h_rdata(h_rdata),
-        .running_o(running), .attn(attn)
+        .running_o(running), .attn(attn),
+        .pins_in(pins_in), .pins_out(pins_out), .pins_oe(pins_oe)
 `ifdef PEFI
         , .t_valid(), .t_thread(), .t_pc(), .t_insn(), .t_blocked(), .t_slot(), .t_borrowed(), .t_cycle()
 `endif
@@ -55,14 +65,15 @@ module tt_um_thomvs_pe #(
         .din(dm_din), .bm(dm_bm), .dout(dm_dout));
 
     // every pad output comes straight from a flop (design rule 4)
-    reg       miso_q, attn_q;
-    always @(posedge clk) begin
-        if (rst) begin miso_q <= 1'b0; attn_q <= 1'b0; end
-        else begin miso_q <= miso; attn_q <= attn; end
+    reg        miso_q, attn_q;
+    reg [13:0] pout_q, poe_q;
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin miso_q <= 1'b0; attn_q <= 1'b0; pout_q <= 14'd0; poe_q <= 14'd0; end
+        else begin miso_q <= miso; attn_q <= attn; pout_q <= pins_out; poe_q <= pins_oe; end
     end
-    assign uo_out  = {miso_q, attn_q, 6'd0};
-    assign uio_out = 8'd0;
-    assign uio_oe  = 8'd0;
+    assign uo_out  = {miso_q, attn_q, pout_q[13:8]};
+    assign uio_out = pout_q[7:0];
+    assign uio_oe  = poe_q[7:0];
 
-    wire _unused = &{ena, ui_in[4:0], uio_in, running, 1'b0};
+    wire _unused = &{ena, running, 1'b0};
 endmodule

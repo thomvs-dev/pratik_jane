@@ -1,4 +1,4 @@
-"""Assembler v0 for the protocol emulator ISA (non-port instructions).
+"""Assembler v0 for the protocol emulator ISA.
 
 Syntax, one instruction per line, ';' or '#' comments, 'label:' definitions:
   nop | halt | sev f | cev f | wev f | trig n | jr rs | gett rd | waitt rs
@@ -10,6 +10,10 @@ Syntax, one instruction per line, ';' or '#' comments, 'label:' definitions:
   bz|bnz|bc|bnc target        jmp|call target       djnz rd, target
   ld rd, [rs+imm6]            st rt, [rs+imm6]
   csrr rd, csr                csrw rs, csr          (csr: number or name, e.g. TID)
+  getts rd | setpt rs | push rs | pushnb rs | pull rd | pullnb rd        (ports, docs/ports.md)
+  setp imm8 | outp rs | setoe imm8 | inp rd    (append .t for timed: setp.t 1)
+  start_tx n | start_rx n | start_txrx n       (append .t for a timed/triggered start)
+  stop | flush | setmode imm8 | clrflags imm8 | pctl act, imm8
   .org addr                   .word value
 Registers r0..r7. Numbers: decimal, 0x hex, 0b binary, negative allowed where signed.
 """
@@ -56,7 +60,11 @@ BCC = {"bz": K.BCC_Z, "bnz": K.BCC_NZ, "bc": K.BCC_C, "bnc": K.BCC_NC}
 SYS0 = {"nop": K.SYS_NOP, "halt": K.SYS_HALT}
 SYSF = {"sev": K.SYS_SEV, "cev": K.SYS_CEV, "wev": K.SYS_WEV, "trig": K.SYS_TRIG}
 SYSR = {"jr": K.SYS_JR, "gett": K.SYS_GETT, "waitt": K.SYS_WAITT, "recv": K.SYS_RECV,
-        "match": K.SYS_MATCH}
+        "match": K.SYS_MATCH, "getts": K.SYS_GETTS, "setpt": K.SYS_SETPT, "push": K.SYS_PUSH,
+        "pull": K.SYS_PULL}
+PINS = {"setp": K.PINS_SETP, "outp": K.PINS_OUTP, "inp": K.PINS_INP, "setoe": K.PINS_SETOE}
+PCTL = {"start_tx": K.PCTL_START_TX, "start_rx": K.PCTL_START_RX, "start_txrx": K.PCTL_START_TXRX,
+        "stop": K.PCTL_STOP, "flush": K.PCTL_FLUSH, "setmode": K.PCTL_SETMODE, "clrflags": K.PCTL_CLRFLAGS}
 
 
 def encode(mn, ops, pc, labels):
@@ -67,8 +75,23 @@ def encode(mn, ops, pc, labels):
         return sys_(SYSF[mn], _chk(_num(ops[0]), 0, 255 if mn == "trig" else 7, "arg"))
     if mn in SYSR:
         return sys_(SYSR[mn], _reg(ops[0]))
-    if mn == "recvnb":
-        return sys_(K.SYS_RECV, 0x80 | _reg(ops[0]))
+    if mn in ("recvnb", "pushnb", "pullnb"):
+        sub = {"recvnb": K.SYS_RECV, "pushnb": K.SYS_PUSH, "pullnb": K.SYS_PULL}[mn]
+        return sys_(sub, 0x80 | _reg(ops[0]))
+    timed = mn.endswith(".t")
+    base_mn = mn[:-2] if timed else mn
+    if base_mn in PINS:
+        k = PINS[base_mn]
+        arg = _reg(ops[0]) if k in (K.PINS_OUTP, K.PINS_INP) else _chk(_num(ops[0], labels), 0, 255, "imm8")
+        return K.OP_PINS << 12 | k << 10 | timed << 9 | arg
+    if base_mn in PCTL:
+        act = PCTL[base_mn]
+        imm = _chk(_num(ops[0], labels), 0, 255, "imm8") if ops else 0
+        if act in (K.PCTL_START_TX, K.PCTL_START_RX, K.PCTL_START_TXRX):
+            imm = _chk(imm, 1, 16, "bits") & 31 | timed << 5
+        return K.OP_PCTL << 12 | act << 8 | imm
+    if mn == "pctl":
+        return K.OP_PCTL << 12 | _chk(_num(ops[0]), 0, 15, "action") << 8 | _chk(_num(ops[1], labels), 0, 255, "imm8")
     if mn in ("send", "sendnb"):
         t = _chk(_num(ops[1]), 0, 3, "thread")
         return sys_(K.SYS_SEND, (0x80 if mn == "sendnb" else 0) | t << 4 | _reg(ops[0]))
