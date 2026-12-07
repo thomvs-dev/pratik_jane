@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 import pe_consts as K
 from pe_port import Port
 from pe_crc import Crc
+from pe_lcu import Lcu
 
 M16 = 0xFFFF
 
@@ -91,6 +92,8 @@ class Model:
     hown: int = 0              # helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU
     ownerr: list = field(default_factory=lambda: [0] * 4)
     _crc_ops: list = field(default_factory=lambda: [None, None])
+    lcu: Lcu = field(default_factory=Lcu)
+    _lcu_w: list = field(default_factory=list)
 
     # ------------------------------------------------------------ scheduler
     def entry(self, n):
@@ -183,6 +186,11 @@ class Model:
                     mb_clears.append(t)
             elif op == K.OP_CSR and not insn >> 11 & 1:
                 self.regs[t][insn >> 8 & 7] = self.csr_read(insn & 0xFF, t, thread_access=True)
+            if op == K.OP_CSR and (insn & 0xFC) == 0x50:          # LCU CSRs (docs/lcu.md)
+                if (self.hown >> 4 & 3) != t:
+                    ownerr_set = t
+                elif insn >> 11 & 1:
+                    self._lcu_w.append((insn & 3, self.regs[t][insn >> 8 & 7]))
             if self.crc_access(insn) is not None:
                 u = self.crc_access(insn)
                 if not self.crc_owner(u, t):
@@ -224,8 +232,13 @@ class Model:
         self.pin_trace.append((n,) + self.pin_outputs())
         if self.pin_hook is not None:
             self.pin_hook[n] = self.pin_trace[-1][1]
+        lp = self.lcu.port
         for t in range(4):
-            self.ports[t].end_cycle(n, pins, port_cmd[t], wait_cmd[t], self.running[t])
+            self.ports[t].end_cycle(n, pins, port_cmd[t], wait_cmd[t], self.running[t],
+                                    lcu=self.lcu if t == lp else None)
+        for off, v in self._lcu_w:
+            self.lcu.csr_write(off, v)
+        self._lcu_w = []
         tx_ev = [p.sn_tx for p in self.ports]
         rx_ev = [p.sn_rx for p in self.ports]
         for u, c in enumerate(self.crcs):
@@ -497,6 +510,11 @@ class Model:
             if thread_access and not self.crc_owner(a >> 3 & 1, t):
                 return 0
             return self.crcs[a >> 3 & 1].csr_read(a & 7)
+        if a & 0xFC == 0x50:
+            if thread_access and (self.hown >> 4 & 3) != t:
+                return 0
+            lp = self.ports[self.lcu.port]
+            return self.lcu.csr_read(a & 3, lp, lp.inwin(self._pins()))
         return {
             K.CSR_TID: t,
             K.CSR_TSTAT: self.ownerr[t] << 1 | self.illegal[t],
@@ -594,7 +612,7 @@ class Model:
             o["writes"].append((insn & 7, self.regs[t][insn >> 8 & 7]))
 
     def pin_outputs(self):
-        outs = [p.outputs() for p in self.ports]
+        outs = [p.outputs(self.lcu if i == self.lcu.port else None) for i, p in enumerate(self.ports)]
         po = oe = 0
         for j in range(14):
             val, en, base, cnt = outs[self.pinown >> 2 * j & 3]
@@ -623,6 +641,9 @@ class Model:
             self.filt = v
         elif a == K.CSR_HOWN:
             self.hown = v & 0x3F
+        elif a & 0xFC == 0x50:
+            self.lcu._syncset = False
+            self.lcu.csr_write(a & 3, v)
         elif a >> 4 == 4:
             c = self.crcs[a >> 3 & 1]
             c.end_cycle([(a & 7, v)], False, None, True, c.sq)   # no snoop while nothing runs

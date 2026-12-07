@@ -84,3 +84,22 @@ PDK version changes.
   non-owner read, OWNERR, SKIP, STOP on TX and RX, last-shift event) are all caught by the
   directed tests. Random lockstep alone caught 5 of them.
 - Area (yosys, slow lib, flat): 353k -> 396k um2 (+43k: unit A 13.7k, unit B 23.1k, glue).
+
+## 2026-12-07: R6 part 2, line-coding unit
+
+- One LCU (docs/lcu.md) attached to any port in SHIFT mode with one pin per shift: NRZI, USB
+  (NRZI + stuff a 0 after six 1s), CAN (NRZ + stuff after five equal bits, limited to SOF..CRC by
+  LCU_SBITS), Manchester TX with TP_IDL and skip-time Manchester RX with SFD hunt; USB EOP
+  (SE0 SE0 J) on TX and SE0 detection with a timestamp on RX; complementary D-/TD- output.
+- All timing changes are whole stalled ticks, so every symbol lasts one tick and the timing
+  checker can count them. PMODE[11] (resync on every edge, RX only) added in the port; with it
+  an RX frame stays continuous across words.
+- Not built: PSTART source 2 (LCU event + delay); turnaround uses the EOP timestamp in PTS and a
+  timed START instead.
+- Tests (test_lcu.py): USB, CAN and 10BASE-T TX checked symbol by symbol against encoders
+  written from the protocol rules; RX of the same waveforms on a 2-3% different bit clock returns
+  the original bytes (USB EOP timestamp and STUFFERR, CAN destuffing, Manchester SFD hunt + EOP);
+  CRC snoop over USB TX sees only data bits; LCU random lockstep.
+- Mutations: 8 seeded LCU/port bugs caught by the directed tests. One more (EOP extension 2
+  instead of 3 ticks) produces an identical wire waveform: only BUSY lasts one tick less.
+- Area (yosys, slow lib, flat): 396k -> 413k um2 (LCU 8.7k; each port +2.8k for the stall hooks).

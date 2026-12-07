@@ -69,7 +69,32 @@ module pe_port (
     output wire        sn_tx_v,
     output wire        sn_tx_b,
     output wire        sn_rx_v,
-    output wire        sn_rx_b
+    output wire        sn_rx_b,
+
+    // line-coding unit (docs/lcu.md): pre-stall view of this port, and the LCU's answers
+    output wire        q_shift1,
+    output wire        q_idle,
+    output wire        q_tick,
+    output wire        q_tx,
+    output wire        q_rx,
+    output wire        q_ld,
+    output wire        q_ldb,
+    output wire        q_txev,
+    output wire        q_txb,
+    output wire        q_txend,
+    output wire [1:0]  q_samp,
+    output wire [1:0]  q_win,
+    output wire        q_w0prev,
+    input  wire        lcu_sel,      // the LCU is on and attached to this port
+    input  wire        lcu_stall,
+    input  wire        lcu_rxsel,
+    input  wire        lcu_rxtick,
+    input  wire        lcu_rxbit,
+    input  wire        lcu_eop,
+    input  wire        lcu_serr,
+    input  wire        lcu_diff,
+    input  wire        lcu_o0,
+    input  wire        lcu_o1
 );
 `include "pe_isa.vh"
 
@@ -78,7 +103,7 @@ module pe_port (
     reg [3:0]  pfrac;
     reg [8:0]  poutwin, pinwin;
     reg [9:5]  pcount;
-    reg        f_late, f_under, f_over, f_cfgerr, f_tout;
+    reg        f_late, f_under, f_over, f_cfgerr, f_tout, f_eop, f_serr;
     reg [3:0]  pclk;
     reg [15:0] pmatch, pmask;
 
@@ -124,7 +149,8 @@ module pe_port (
     reg  [7:0] h1, h2;                         // input window history for majority-3
     wire [7:0] cur8 = inwin[7:0];
     wire [7:0] maj8 = (cur8 & h1) | (cur8 & h2) | (h1 & h2);
-    wire [7:0] samp = maj_en ? maj8 : cur8;
+    wire [7:0] samp_p = maj_en ? maj8 : cur8;
+    wire [7:0] samp   = lcu_sel ? {samp_p[7:1], lcu_rxbit} : samp_p;   // LCU: decoded data bit
 
     // ---------------- transfer state ----------------
     reg        tx_act, rx_act, rx_wait;
@@ -143,7 +169,9 @@ module pe_port (
     wire        div_tick = counting && (nxt >= per);
     wire        clk_in   = inwin[pclk];
     wire        clk_edge = synss && (tx_act | rx_act) && (clk_in != clkprev);
-    wire        tick     = div_tick || clk_edge;
+    wire        tick_raw = div_tick || clk_edge;
+    // LCU: a stalled tick does nothing but advance the divider; Manchester RX ticks come from the LCU
+    wire        tick     = lcu_rxsel ? lcu_rxtick : (tick_raw && !lcu_stall);
     // SHIFT: every tick samples, shifts and counts a group. SYNC: two ticks per group.
     wire        grp_adv  = syncx ? (tick && hph) : tick;
     wire        samp_ev  = syncx ? (tick && (cpha ? hph : !hph)) : tick;
@@ -162,7 +190,8 @@ module pe_port (
     end
     wire [15:0] kmask = (16'd1 << kk) - 16'd1;
     wire [15:0] shpins = tx_act ? {8'd0, tgrp} : (idle ? kmask : 16'd0);
-    wire [15:0] dat_val = xfer ? ((gout & ~kmask) | (shpins & kmask)) : gout;
+    wire [15:0] dat_raw = xfer ? ((gout & ~kmask) | (shpins & kmask)) : gout;
+    wire [15:0] dat_val = lcu_sel ? {dat_raw[15:2], lcu_diff ? lcu_o1 : dat_raw[1], lcu_o0} : dat_raw;
     wire [15:0] clkbit  = 16'd1 << pclk;
     wire [15:0] out_val = syncm ? ((dat_val & ~clkbit) | ({16{cpol ^ hph}} & clkbit)) : dat_val;
     wire [3:0]  out_base = poutwin[3:0];
@@ -245,6 +274,24 @@ module pe_port (
     assign sn_rx_v = samp_ev && rx_act && !stop;
     assign sn_rx_b = samp[0];
 
+    // pre-stall view for the LCU (SHIFT mode, one pin per shift)
+    wire        we_pre   = tick_raw && (bits_nx >= nbits);
+    wire        nx_pre   = more_tx && txn != 2'd0;
+    wire [15:0] ldn_w    = tx_load(tx_head, nbits, lsb);
+    assign q_shift1 = shiftm && pmode[5:4] == 2'd0;
+    assign q_idle   = idle;
+    assign q_tick   = tick_raw;
+    assign q_tx     = tx_act;
+    assign q_rx     = rx_act;
+    assign q_ld     = ld_start && !stop;
+    assign q_ldb    = lsb ? ld_w[0] : ld_w[15];
+    assign q_txev   = tick_raw && tx_act && (!we_pre || nx_pre);
+    assign q_txb    = we_pre ? (lsb ? ldn_w[0] : ldn_w[15]) : (lsb ? tsr_sh[0] : tsr_sh[15]);
+    assign q_txend  = we_pre && tx_act && !nx_pre;
+    assign q_samp   = samp_p[1:0];
+    assign q_win    = inwin[1:0];
+    assign q_w0prev = e0prev;
+
     // CSR-side config write allowed?
     wire cfg_csr = (csr_wa == 4'h0 || csr_wa == 4'h1 || csr_wa == 4'h2 || csr_wa == 4'h3 || csr_wa == 4'h5 ||
                     csr_wa == 4'h4 || csr_wa == 4'h6 || csr_wa == 4'h7);
@@ -266,6 +313,7 @@ module pe_port (
             pmode <= 16'd0; pdiv <= 16'd1; pfrac <= 4'd0; poutwin <= 9'd0; pinwin <= 9'd0;
             pcount <= 5'd0; pstart <= 16'd0; pt <= 16'd0; gout <= 16'd0; goe <= 16'd0; pts <= 16'd0;
             f_late <= 1'b0; f_under <= 1'b0; f_over <= 1'b0; f_cfgerr <= 1'b0; f_tout <= 1'b0;
+            f_eop <= 1'b0; f_serr <= 1'b0;
             pclk <= 4'd0; pmatch <= 16'd0; pmask <= 16'd0; hph <= 1'b0; clkprev <= 1'b0; e0prev <= 1'b0;
             warmed <= 1'b0; wseen <= 1'b0; wpin <= 4'd0; wfall <= 1'b0; wtsr <= 1'b0; wprev <= 1'b0;
             tx_hd <= 1'b0; rx_hd <= 1'b0; txn <= 2'd0; rxn <= 2'd0;
@@ -334,7 +382,7 @@ module pe_port (
                 end else begin
                     // RX only
                     if (more_rx) begin
-                        if (resync && shiftm) begin
+                        if (resync && shiftm && !pmode[11]) begin   // PMODE[11]: frame stays continuous
                             rx_act <= 1'b0;
                             rx_wait <= 1'b1;
                             acc <= 20'd0;
@@ -347,6 +395,18 @@ module pe_port (
                     end
                 end
             end
+
+            // resync on every edge (PMODE[11], RX only), docs/lcu.md
+            if (pmode[11] && shiftm && rx_act && !tx_act && inwin[0] != e0prev) acc <= {1'b0, per[19:1]};
+
+            // LCU end of packet: the RX transfer ends, unfinished bits are dropped
+            if (lcu_eop) begin
+                rx_act <= 1'b0;
+                acc    <= 20'd0;
+                pts    <= time16;
+                f_eop  <= 1'b1;
+            end
+            if (lcu_serr) f_serr <= 1'b1;
 
             // ---------------- start (immediate or pending) ----------------
             if (st_now && !stop) begin
@@ -445,6 +505,8 @@ module pe_port (
                 if (pctl_imm[0]) f_late   <= 1'b0;
                 if (pctl_imm[1]) f_under  <= 1'b0;
                 if (pctl_imm[2]) f_over   <= 1'b0;
+                if (pctl_imm[3]) f_eop    <= 1'b0;
+                if (pctl_imm[4]) f_serr   <= 1'b0;
                 if (pctl_imm[5]) f_tout   <= 1'b0;
                 if (pctl_imm[6]) f_cfgerr <= 1'b0;
             end
@@ -452,6 +514,8 @@ module pe_port (
                 if (csr_wd[8])  f_late   <= 1'b0;
                 if (csr_wd[9])  f_under  <= 1'b0;
                 if (csr_wd[10]) f_over   <= 1'b0;
+                if (csr_wd[11]) f_eop    <= 1'b0;
+                if (csr_wd[12]) f_serr   <= 1'b0;
                 if (csr_wd[13]) f_tout   <= 1'b0;
                 if (csr_wd[14]) f_cfgerr <= 1'b0;
             end
@@ -461,6 +525,8 @@ module pe_port (
             if (word_end && tx_act && more_tx && txn == 2'd0 && frame != 5'd0) f_under <= 1'b1;
             if (st_now && !stop && st_act != 2'd1 && !edgets && txn == 2'd0) f_under <= 1'b1;
             if (e_edge && rxn[1]) f_over <= 1'b1;
+            if (lcu_eop)  f_eop  <= 1'b1;
+            if (lcu_serr) f_serr <= 1'b1;
             if ((pctl_v && pctl_act == PCTL_SETMODE && busy) || (csr_we && cfg_csr && busy)) f_cfgerr <= 1'b1;
 
             // ---------------- WAIT watcher, level TS, timeout ----------------
@@ -494,7 +560,7 @@ module pe_port (
     end
 
     assign pts_o = pts;
-    wire [15:0] pstat = {1'b0, f_cfgerr, f_tout, 2'b00, f_over, f_under, f_late, pv, busy, 1'b0, rxn, 1'b0, txn};
+    wire [15:0] pstat = {1'b0, f_cfgerr, f_tout, f_serr, f_eop, f_over, f_under, f_late, pv, busy, 1'b0, rxn, 1'b0, txn};
 
     always @(*) begin
         case (csr_ra)

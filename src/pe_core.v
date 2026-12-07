@@ -244,6 +244,12 @@ module pe_core #(
     wire [4:0]  p_wkey [0:3];
     wire [15:0] p_pt [0:3];
     wire [3:0]  sn_tx_v, sn_tx_b, sn_rx_v, sn_rx_b;
+    wire [3:0]  q_shift1, q_idle, q_tick, q_tx, q_rx, q_ld, q_ldb, q_txev, q_txb, q_txend, q_w0prev;
+    wire [1:0]  q_samp [0:3];
+    wire [1:0]  q_win [0:3];
+    wire [1:0]  l_port;
+    wire [15:0] l_rd;
+    wire        l_on, l_stall, l_rxsel, l_rxtick, l_rxbit, l_eop, l_serr, l_diff, l_o0, l_o1;
     // WAIT in RD (docs/ports.md "WAIT")
     wire        wait_rd   = rd_valid && op_rd == OP_WAIT;
     wire        wt_edge   = rd_insn[11];                           // RISE / FALL
@@ -498,6 +504,8 @@ module pe_core #(
     wire        crc_own_ex = (crc_u_ex ? hown[3:2] : hown[1:0]) == ex_thread;
     wire        crc_ok_ex  = crc_acc_ex && crc_own_ex;
     wire [15:0] crc_rdv [0:1];
+    wire        lcu_acc_ex = ex_valid && op_ex == OP_CSR && ex_insn[7:2] == 6'b010100;   // 0x50-0x53
+    wire        lcu_own_ex = hown[5:4] == ex_thread;
     wire [7:0] csr_a  = csr_ex ? ex_insn[7:0] : h_addr[7:0];
     wire [1:0] csr_t  = csr_ex ? ex_thread : h_thread;
     wire [1:0] ts_thread = csr_t;
@@ -567,7 +575,8 @@ module pe_core #(
             CSR_FILT:       csr_rd = filt;
             CSR_HOWN:       csr_rd = {10'd0, hown};
             default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] :
-                                     (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] : 16'd0;
+                                     (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] :
+                                     (csr_a[7:2] == 6'b010100 && !(csr_ex && hown[5:4] != ex_thread)) ? l_rd : 16'd0;
         endcase
     end
 
@@ -690,7 +699,6 @@ module pe_core #(
                 illegal[ex_thread] <= 1'b0;
             if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[1])
                 ownerr[ex_thread] <= 1'b0;
-            if (crc_acc_ex && !crc_own_ex) ownerr[ex_thread] <= 1'b1;      // set wins
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_HOWN) hown <= ex_a[5:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
@@ -831,6 +839,9 @@ module pe_core #(
                 end
             end
             if (!h_req) h_wait <= 9'd0;
+            // helper access by a non-owner (after the host block: a set wins over a host clear)
+            if (crc_acc_ex && !crc_own_ex) ownerr[ex_thread] <= 1'b1;
+            if (lcu_acc_ex && !lcu_own_ex) ownerr[ex_thread] <= 1'b1;
         end
     end
 
@@ -856,6 +867,7 @@ module pe_core #(
         wire me    = ex_valid && ex_thread == gp;
         wire t_csr = csr_ex && ex_insn[11] && ex_thread == gp && ex_insn[7:4] == 4'h2;
         wire h_pcw = h_csr_wr && h_thread == gp && h_addr[7:4] == 4'h2;
+        wire lsel  = l_on && l_port == gp;
         pe_port u_port (
             .clk(clk), .rst(rst), .time16(time_r[15:0]), .pins_in(pins_f),
             .push_v(me && ex_sys && sub_ex == SYS_PUSH && ex_pok), .push_d(ex_a),
@@ -876,8 +888,28 @@ module pe_core #(
             .w_tsnow(wt_tsnow && rd_thread == gp), .w_to(wt_to && rd_thread == gp),
             .w_armed(p_warmed[gp]), .w_key(p_wkey[gp]), .w_seen(p_wseen[gp]), .pat_ok(p_pat[gp]),
             .pt_o(p_pt[gp]),
-            .sn_tx_v(sn_tx_v[gp]), .sn_tx_b(sn_tx_b[gp]), .sn_rx_v(sn_rx_v[gp]), .sn_rx_b(sn_rx_b[gp]));
+            .sn_tx_v(sn_tx_v[gp]), .sn_tx_b(sn_tx_b[gp]), .sn_rx_v(sn_rx_v[gp]), .sn_rx_b(sn_rx_b[gp]),
+            .q_shift1(q_shift1[gp]), .q_idle(q_idle[gp]), .q_tick(q_tick[gp]), .q_tx(q_tx[gp]), .q_rx(q_rx[gp]),
+            .q_ld(q_ld[gp]), .q_ldb(q_ldb[gp]), .q_txev(q_txev[gp]), .q_txb(q_txb[gp]), .q_txend(q_txend[gp]),
+            .q_samp(q_samp[gp]), .q_win(q_win[gp]), .q_w0prev(q_w0prev[gp]),
+            .lcu_sel(lsel), .lcu_stall(lsel && l_stall), .lcu_rxsel(lsel && l_rxsel), .lcu_rxtick(l_rxtick),
+            .lcu_rxbit(l_rxbit), .lcu_eop(lsel && l_eop), .lcu_serr(lsel && l_serr), .lcu_diff(l_diff),
+            .lcu_o0(l_o0), .lcu_o1(l_o1));
     end endgenerate
+
+    // ------------------------------------------------------------------
+    // Line-coding unit (docs/lcu.md): one, attached to port LCU_CFG.PORT
+    // ------------------------------------------------------------------
+    wire        l_we = (lcu_acc_ex && lcu_own_ex && ex_insn[11]) || (h_csr_wr && h_addr[7:2] == 6'b010100);
+    pe_lcu u_lcu (
+        .clk(clk), .rst(rst), .we(l_we), .wa(lcu_acc_ex ? ex_insn[1:0] : h_addr[1:0]),
+        .wd(lcu_acc_ex ? ex_a : h_wdata), .ra(csr_a[1:0]), .rd(l_rd), .port_o(l_port),
+        .p_shift1(q_shift1[l_port]), .p_idle(q_idle[l_port]), .p_tick(q_tick[l_port]), .p_tx(q_tx[l_port]),
+        .p_rx(q_rx[l_port]), .p_ld(q_ld[l_port]), .p_ldb(q_ldb[l_port]), .p_txev(q_txev[l_port]),
+        .p_txb(q_txb[l_port]), .p_txend(q_txend[l_port]), .p_s0(q_samp[l_port][0]), .p_s1(q_samp[l_port][1]),
+        .p_w0(q_win[l_port][0]), .p_w1(q_win[l_port][1]), .p_w0prev(q_w0prev[l_port]),
+        .on(l_on), .stall(l_stall), .rxsel(l_rxsel), .rxtick(l_rxtick), .rxbit(l_rxbit), .eop(l_eop),
+        .serr(l_serr), .diff(l_diff), .o0(l_o0), .o1(l_o1));
 
     // ------------------------------------------------------------------
     // CRC units A (16-bit) and B (32-bit), docs/crc.md

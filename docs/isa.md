@@ -49,8 +49,8 @@ change them here first, then in the RTL and the model.
 - MOVG functions 4 to 7 and JMP kinds 2 and 3 are reserved: NOP plus the sticky ILLEGAL bit (SC-3).
 - Port instructions (PINS, PCTL, GETTS, SETPT, PUSH, PULL and the NB forms) are implemented since
   R3 and WAIT since R4; their behaviour is in [ports.md](ports.md). `CRC` and `PCTL CRCCLR` are
-  implemented since R6 ([crc.md](crc.md)). LCU and LA instructions (and the LA PCTL actions) are
-  still NOPs; their blocks arrive in R6 and R7.
+  implemented since R6 ([crc.md](crc.md)), and so is the line-coding unit ([lcu.md](lcu.md)). LA
+  instructions (TRIG and the LA PCTL actions) are still NOPs until R7.
 
 ## CSRs (thread view)
 
@@ -65,6 +65,7 @@ change them here first, then in the RTL and the model.
 | 0x10 to 0x15 | SCHED_CTRL, SCHED_TAB0..3, SCHED_STAT | v3 5.1; threads can only read them |
 | 0x20 to 0x2F | port CSRs | [ports.md](ports.md) |
 | 0x40 to 0x4F | CRC A and B | [crc.md](crc.md); owner only |
+| 0x50 to 0x53 | LCU_CFG, LCU_SBITS, LCU_TPIDL, LCU_STAT | [lcu.md](lcu.md); owner only |
 | 0x70 to 0x74 | PINOWN_LO/HI, ODEN, FILT, HOWN | global pin and helper ownership |
 | other | | read 0, writes ignored |
 

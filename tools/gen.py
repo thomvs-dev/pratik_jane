@@ -35,6 +35,7 @@ def build():
         ("WC", s["wait_cond"], 2),
         ("PCTL", s["pctl_act"], 4),
         ("PM", s["pmode"], 3),
+        ("LM", s["lcu_mode"], 3),
         ("BLK", s["blocked_reason"], 3),
         ("SERR", s["sched_err"], 2),
         ("HC", s["host_cmd"], 8),
