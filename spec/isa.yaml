@@ -98,6 +98,12 @@ pmode:              # PMODE[2:0]
   SYNC_SLAVE:  3    # R4
   EDGE_TS:     4    # R4
 
+wait_cond:          # WAIT [11:10]
+  LOW:  0
+  HIGH: 1
+  RISE: 2
+  FALL: 3
+
 blocked_reason:     # thread status reason codes
   NONE:    0
   WEV:     1
@@ -128,8 +134,11 @@ csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
   PFRAC:      {addr: 0x22, access: RW,  reset: 0}
   POUTWIN:    {addr: 0x23, access: RW,  reset: 0}
   PINWIN:     {addr: 0x24, access: RW,  reset: 0}
+  PCLKPIN:    {addr: 0x25, access: RW,  reset: 0}   # R4
   PCOUNT:     {addr: 0x26, access: RW,  reset: 0}
   PSTART:     {addr: 0x27, access: RW,  reset: 0}
+  PMATCH:     {addr: 0x28, access: RW,  reset: 0}   # R4
+  PMASK:      {addr: 0x29, access: RW,  reset: 0}   # R4
   PTS:        {addr: 0x2A, access: RO,  reset: 0}
   PSTAT:      {addr: 0x2B, access: W1C, reset: 0}
   POUT:       {addr: 0x2C, access: RW,  reset: 0}
@@ -139,8 +148,9 @@ csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
   # global pin ownership: 2 bits per output pin O0-O13 (port number)
   PINOWN_LO:  {addr: 0x70, access: RW,  reset: 0}
   PINOWN_HI:  {addr: 0x71, access: RW,  reset: 0}
-  # 0x25 PCLKPIN, 0x28/0x29 PMATCH/PMASK (R4); 0x40-0x4F CRC (R6), 0x50-0x57 LCU (R6),
-  # 0x60-0x6F LA (R7), 0x72-0x77 pins ODEN/FILT (R4), 0x78-0x7F MT_* match unit (reserved)
+  ODEN:       {addr: 0x72, access: RW,  reset: 0}   # R4: open drain on uio O0-O7
+  FILT:       {addr: 0x73, access: RW,  reset: 0}   # R4: majority-3 filter on I0-I15
+  # 0x40-0x4F CRC (R6), 0x50-0x57 LCU (R6), 0x60-0x6F LA (R7), 0x78-0x7F MT_* match unit (reserved)
 
 sched_err:
   OK:       0

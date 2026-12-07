@@ -103,6 +103,10 @@ module pe_core #(
     reg         sched_err_run;                 // sticky: write while running (SC-11)
     reg         sched_restart;
     reg  [27:0] pinown;                        // 2 bits per output pin O0-O13 (docs/ports.md)
+    reg  [7:0]  oden;                          // open drain on O0-O7 (R4)
+    reg  [15:0] filt;                          // majority-3 input filter on I0-I15 (R4)
+    reg  [15:0] pf1, pf2;                      // pins_in of the last two cycles
+    wire [15:0] pins_f = (filt & ((pins_in & pf1) | (pins_in & pf2) | (pf1 & pf2))) | (~filt & pins_in);
 
     assign running_o = running;
     assign attn = 1'b0;                        // ATTN sources arrive with the debug unit (R4)
@@ -234,6 +238,23 @@ module pe_core #(
     wire [15:0] p_csr [0:3];
     wire [15:0] p_oval [0:3];
     wire [15:0] p_ooe [0:3];
+    wire [3:0]  p_warmed, p_wseen, p_pat;
+    wire [4:0]  p_wkey [0:3];
+    wire [15:0] p_pt [0:3];
+    // WAIT in RD (docs/ports.md "WAIT")
+    wire        wait_rd   = rd_valid && op_rd == OP_WAIT;
+    wire        wt_edge   = rd_insn[11];                           // RISE / FALL
+    wire        wt_lvl    = pins_f[rd_insn[3:0]];
+    wire        wt_match  = p_warmed[rd_thread] && p_wkey[rd_thread] == {rd_insn[3:0], rd_insn[10]};
+    wire        wt_cond   = rd_insn[7] ? p_pat[rd_thread] :
+                            wt_edge    ? (wt_match && p_wseen[rd_thread]) : (wt_lvl == rd_insn[10]);
+    wire [15:0] wt_dt     = time_r[15:0] - p_pt[rd_thread];
+    wire        wt_tohit  = rd_insn[9] && !wt_dt[15];
+    wire        wt_pass   = wt_cond || wt_tohit;
+    wire        wt_arm    = wait_rd && !rd_insn[7] && wt_edge && !wt_match && !wt_pass;
+    wire        wt_clr    = wait_rd && wt_pass;
+    wire        wt_to     = wait_rd && !wt_cond && wt_tohit;
+    wire        wt_tsnow  = wait_rd && wt_cond && rd_insn[8] && (rd_insn[7] || !wt_edge);
     wire        pctl_start_rd = op_rd == OP_PCTL && rd_insn[11:10] == 2'b00 && rd_insn[9:8] != 2'b11;
     wire        pctl_timed_rd = pctl_start_rd && rd_insn[5] && p_start_t[rd_thread];
     wire        pins_timed_rd = op_rd == OP_PINS && rd_insn[9] && rd_insn[11:10] != PINS_INP;
@@ -266,6 +287,10 @@ module pe_core #(
                 default: ;
             endcase
             OP_PINS: if (pins_timed_rd && p_pend[rd_thread]) begin blk = 1'b1; blk_why = BLK_PORT; end
+            OP_WAIT: begin
+                if (!wt_pass) begin blk = 1'b1; blk_why = BLK_PORT; end
+                port_ok = !(wt_tohit && !wt_cond);             // C for TO
+            end
             OP_PCTL: begin
                 if (rd_insn[11:8] >= 4'd10) ill_rd = 1'b1;
                 if (pctl_start_rd && (p_busy[rd_thread] || p_pstart[rd_thread] ||
@@ -397,6 +422,7 @@ module pe_core #(
                 default: ;
             endcase
             OP_PINS: if (ex_insn[11:10] == PINS_INP) begin we = 1'b1; res = p_inwin[ex_thread]; end
+            OP_WAIT: if (ex_insn[9]) begin wc = 1'b1; nc = !ex_pok; end
             OP_ALU: begin
                 we = 1'b1; wz = 1'b1; wc = 1'b1;
                 case (ex_insn[2:0])
@@ -518,6 +544,8 @@ module pe_core #(
             CSR_SCHED_STAT: csr_rd = sched_stat;
             CSR_PINOWN_LO:  csr_rd = pinown[15:0];
             CSR_PINOWN_HI:  csr_rd = {4'd0, pinown[27:16]};
+            CSR_ODEN:       csr_rd = {8'd0, oden};
+            CSR_FILT:       csr_rd = filt;
             default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] : 16'd0;
         endcase
     end
@@ -566,6 +594,7 @@ module pe_core #(
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
             mfull_at_rd_ex <= 1'b0; ex_pok <= 1'b0; pinown <= 28'd0;
+            oden <= 8'd0; filt <= 16'd0; pf1 <= 16'd0; pf2 <= 16'd0;
             wb_thread <= 2'd0; wb_rd <= 3'd0; wb_res <= 16'd0; wb_half <= 1'b0;
             running <= 4'd0; step_pend <= 4'd0; blocked <= 4'd0; illegal <= 4'd0; run_refused <= 4'd0;
             fz <= 4'd0; fc <= 4'd0; mfull <= 4'd0; fvalid <= 4'd0;
@@ -640,6 +669,10 @@ module pe_core #(
                 illegal[ex_thread] <= 1'b0;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ODEN) oden <= ex_a[7:0];
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_FILT) filt <= ex_a;
+            pf1 <= pins_in;
+            pf2 <= pf1;
 
             // ---------------- EX -> WB ----------------
             wb_we     <= we;
@@ -680,6 +713,8 @@ module pe_core #(
                         h_ack <= 1'b1;
                         if (h_addr[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= h_wdata;
                         if (h_addr[7:0] == CSR_PINOWN_HI) pinown[27:16] <= h_wdata[11:0];
+                        if (h_addr[7:0] == CSR_ODEN) oden <= h_wdata[7:0];
+                        if (h_addr[7:0] == CSR_FILT) filt <= h_wdata;
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
                             if (any_run) begin
                                 sched_err_run <= 1'b1;               // SC-11
@@ -795,7 +830,7 @@ module pe_core #(
         wire t_csr = csr_ex && ex_insn[11] && ex_thread == gp && ex_insn[7:4] == 4'h2;
         wire h_pcw = h_csr_wr && h_thread == gp && h_addr[7:4] == 4'h2;
         pe_port u_port (
-            .clk(clk), .rst(rst), .time16(time_r[15:0]), .pins_in(pins_in),
+            .clk(clk), .rst(rst), .time16(time_r[15:0]), .pins_in(pins_f),
             .push_v(me && ex_sys && sub_ex == SYS_PUSH && ex_pok), .push_d(ex_a),
             .pull_v(me && ex_sys && sub_ex == SYS_PULL && ex_pok),
             .pins_v(me && op_ex == OP_PINS && ex_insn[11:10] != PINS_INP),
@@ -808,7 +843,12 @@ module pe_core #(
             .pull_d(p_pull[gp]), .inwin(p_inwin[gp]), .pts_o(p_pts[gp]), .csr_rd(p_csr[gp]),
             .tx_full(p_txfull[gp]), .rx_empty(p_rxempty[gp]), .busy_o(p_busy[gp]),
             .pend_v_o(p_pend[gp]), .pend_start_o(p_pstart[gp]), .start_at_t(p_start_t[gp]),
-            .pin_val(p_oval[gp]), .pin_oe(p_ooe[gp]));
+            .pin_val(p_oval[gp]), .pin_oe(p_ooe[gp]),
+            .run_i(running[gp]), .w_arm(wt_arm && rd_thread == gp), .w_pin(rd_insn[3:0]),
+            .w_fall(rd_insn[10]), .w_ts(rd_insn[8]), .w_clr(wt_clr && rd_thread == gp),
+            .w_tsnow(wt_tsnow && rd_thread == gp), .w_to(wt_to && rd_thread == gp),
+            .w_armed(p_warmed[gp]), .w_key(p_wkey[gp]), .w_seen(p_wseen[gp]), .pat_ok(p_pat[gp]),
+            .pt_o(p_pt[gp]));
     end endgenerate
 
     // pin mux: pin j shows its owner's value (the ports hand over pin-space vectors)
@@ -820,6 +860,10 @@ module pe_core #(
             own = pinown[2*pj +: 2];
             pins_out[pj] = p_oval[own][pj];
             pins_oe[pj]  = p_ooe[own][pj];
+            if (pj < 8 && oden[pj[2:0]]) begin                  // open drain: drive 0 or float
+                pins_oe[pj]  = p_ooe[own][pj] & ~p_oval[own][pj];
+                pins_out[pj] = 1'b0;
+            end
         end
     end
 

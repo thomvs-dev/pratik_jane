@@ -14,6 +14,7 @@ Syntax, one instruction per line, ';' or '#' comments, 'label:' definitions:
   setp imm8 | outp rs | setoe imm8 | inp rd    (append .t for timed: setp.t 1)
   start_tx n | start_rx n | start_txrx n       (append .t for a timed/triggered start)
   stop | flush | setmode imm8 | clrflags imm8 | pctl act, imm8
+  wait low|high|rise|fall, pin | waitp       (append .to and/or .ts: wait.to.ts rise, 3)
   .org addr                   .word value
 Registers r0..r7. Numbers: decimal, 0x hex, 0b binary, negative allowed where signed.
 """
@@ -90,6 +91,18 @@ def encode(mn, ops, pc, labels):
         if act in (K.PCTL_START_TX, K.PCTL_START_RX, K.PCTL_START_TXRX):
             imm = _chk(imm, 1, 16, "bits") & 31 | timed << 5
         return K.OP_PCTL << 12 | act << 8 | imm
+    if mn.split(".")[0] in ("wait", "waitp"):
+        base_mn = mn.split(".")[0]
+        # wait low|high|rise|fall, pin  /  waitp ; suffixes .to (timeout at PT) and .ts (timestamp)
+        sfx = mn.split(".")[1:]
+        bad = [x for x in sfx if x not in ("to", "ts")]
+        if bad:
+            raise AsmError(f"bad wait suffix {bad}")
+        w = K.OP_WAIT << 12 | ("to" in sfx) << 9 | ("ts" in sfx) << 8
+        if base_mn == "waitp":
+            return w | 1 << 7
+        cond = {"low": K.WC_LOW, "high": K.WC_HIGH, "rise": K.WC_RISE, "fall": K.WC_FALL}[ops[0]]
+        return w | cond << 10 | _chk(_num(ops[1]), 0, 15, "pin")
     if mn == "pctl":
         return K.OP_PCTL << 12 | _chk(_num(ops[0]), 0, 15, "action") << 8 | _chk(_num(ops[1], labels), 0, 255, "imm8")
     if mn in ("send", "sendnb"):

@@ -81,6 +81,11 @@ class Model:
     pin_trace: list = field(default_factory=list)
     _pinown_w: object = None
     pin_hook: object = None    # optional dict cycle -> pins_out, filled every cycle (loopback)
+    oden: int = 0              # R4 open drain on O0-O7
+    filt: int = 0              # R4 majority-3 filter on I0-I15
+    pf1: int = 0               # raw pins_in one and two cycles ago
+    pf2: int = 0
+    _glob_w: dict = field(default_factory=dict)
 
     # ------------------------------------------------------------ scheduler
     def entry(self, n):
@@ -151,8 +156,10 @@ class Model:
         n = self.now
         ev_set = ev_clr = 0
         mb_writes, mb_clears = [], []
-        pins = self.pins_in(n) if self.pins_in else 0
+        raw = self.pins_in(n) if self.pins_in else 0
+        pins = self._pins()
         port_cmd = [None] * 4
+        wait_cmd = [None] * 4
 
         # ---- EX phase: instruction issued in n-2
         if self.ex_stage:
@@ -178,6 +185,7 @@ class Model:
             t, slot, borrowed, ipc = self.rd_stage
             insn = self.imem[ipc]
             blocked, why, extra = self.execute_rd(t, insn, ipc, n)
+            wait_cmd[t] = extra.pop("wcmd", None)
             if not blocked:
                 if extra.get("wev") is not None:
                     ev_clr |= 1 << extra["wev"]
@@ -202,9 +210,13 @@ class Model:
         if self.pin_hook is not None:
             self.pin_hook[n] = self.pin_trace[-1][1]
         for t in range(4):
-            self.ports[t].end_cycle(n, pins, port_cmd[t])
+            self.ports[t].end_cycle(n, pins, port_cmd[t], wait_cmd[t], self.running[t])
         if self._pinown_w is not None:
             self.pinown, self._pinown_w = self._pinown_w, None
+        for name, v in self._glob_w.items():
+            setattr(self, name, v)
+        self._glob_w = {}
+        self.pf1, self.pf2 = raw, self.pf1
 
         # ---- end of cycle n: shared-state updates
         for t in halting:
@@ -382,7 +394,28 @@ class Model:
                 if st["busy"] or st["pend_start"] or (timed and st["pend"]):
                     self.pc[t] = pc
                     return True, K.BLK_PORT, extra
-        # WAIT and CRC: no-ops until R4/R6
+        elif op == K.OP_WAIT:
+            p = self.ports[t]
+            pins = self._pins()
+            cond, to, ts, pat, pin = insn >> 10 & 3, insn >> 9 & 1, insn >> 8 & 1, insn >> 7 & 1, insn & 15
+            edge = cond >= K.WC_RISE
+            match = p.warmed and (p.wpin, p.wfall) == (pin, cond & 1)
+            if pat:
+                ok = p.pat_ok(pins)
+            elif edge:
+                ok = match and p.wseen
+            else:
+                ok = (pins >> pin & 1) == (cond & 1)
+            tohit = bool(to) and ((n - p.pt) & M16) < 0x8000
+            if not (ok or tohit):
+                if not pat and edge and not match:
+                    extra["wcmd"] = dict(arm=True, pin=pin, fall=cond & 1, ts=bool(ts))
+                self.pc[t] = pc
+                return True, K.BLK_PORT, extra
+            extra["wcmd"] = dict(clr=True, to=not ok, tsnow=ok and bool(ts) and (pat or not edge))
+            if to:
+                setf(c=not ok)
+        # CRC: no-op until R6
         self.pc[t] = npc
         return False, K.BLK_NONE, extra
 
@@ -450,11 +483,16 @@ class Model:
             K.CSR_SCHED_STAT: self.sched_stat(),
             K.CSR_PINOWN_LO: self.pinown & M16,
             K.CSR_PINOWN_HI: self.pinown >> 16 & 0xFFF,
+            K.CSR_ODEN: self.oden,
+            K.CSR_FILT: self.filt,
         }.get(a, self.ports[t].csr_read(a, self._pins()) if a >> 4 == 2 else 0)
 
     # ------------------------------------------------------------ ports
     def _pins(self):
-        return self.pins_in(self.now) if self.pins_in else 0
+        """Filtered input space of the current cycle (FILT, docs/ports.md)."""
+        a = self.pins_in(self.now) if self.pins_in else 0
+        b, c = self.pf1, self.pf2
+        return (self.filt & ((a & b) | (a & c) | (b & c))) | (~self.filt & a & M16)
 
     def port_ex(self, t, insn, ex, pins):
         """EX-stage port work of thread t in this cycle: register reads now, the command
@@ -488,6 +526,10 @@ class Model:
                 self._pinown_w = (self.pinown & ~M16) | v
             elif a == K.CSR_PINOWN_HI:
                 self._pinown_w = (self.pinown & M16) | (v & 0xFFF) << 16
+            elif a == K.CSR_ODEN:
+                self._glob_w["oden"] = v & 0xFF
+            elif a == K.CSR_FILT:
+                self._glob_w["filt"] = v
         return None
 
     def pin_outputs(self):
@@ -497,8 +539,11 @@ class Model:
             val, en, base, cnt = outs[self.pinown >> 2 * j & 3]
             b = (j - base) % 16
             if b < cnt:
-                po |= (val >> b & 1) << j
-                oe |= (en >> b & 1) << j
+                v, e = val >> b & 1, en >> b & 1
+                if j < 8 and self.oden >> j & 1:      # open drain: drive 0 or float
+                    v, e = 0, e & (1 - v)
+                po |= v << j
+                oe |= e << j
         return po, oe
 
     def host_csr_write(self, t, a, v):
@@ -511,3 +556,7 @@ class Model:
             self.pinown = (self.pinown & ~M16) | v
         elif a == K.CSR_PINOWN_HI:
             self.pinown = (self.pinown & M16) | (v & 0xFFF) << 16
+        elif a == K.CSR_ODEN:
+            self.oden = v & 0xFF
+        elif a == K.CSR_FILT:
+            self.filt = v

@@ -31,6 +31,21 @@ module pe_port (
     input  wire [15:0] csr_wd,
     input  wire [3:0]  csr_ra,
 
+    // WAIT (from the core's RD stage, docs/ports.md "WAIT")
+    input  wire        run_i,       // this port's thread is running
+    input  wire        w_arm,       // arm the edge watcher
+    input  wire [3:0]  w_pin,
+    input  wire        w_fall,      // 0 rise, 1 fall
+    input  wire        w_ts,        // write PTS at the edge
+    input  wire        w_clr,       // WAIT passed: disarm
+    input  wire        w_tsnow,     // level/PAT WAIT with TS passed: PTS = TIME now
+    input  wire        w_to,        // WAIT passed by timeout: set TIMEOUT
+    output wire        w_armed,
+    output wire [4:0]  w_key,       // {pin, fall} the watcher is armed with
+    output wire        w_seen,
+    output wire        pat_ok,
+    output wire [15:0] pt_o,
+
     // reads
     output wire [15:0] pull_d,      // RX FIFO head
     output wire [15:0] inwin,       // input window
@@ -57,10 +72,19 @@ module pe_port (
     reg [3:0]  pfrac;
     reg [8:0]  poutwin, pinwin;
     reg [9:5]  pcount;
-    reg        f_late, f_under, f_over, f_cfgerr;
+    reg        f_late, f_under, f_over, f_cfgerr, f_tout;
+    reg [3:0]  pclk;
+    reg [15:0] pmatch, pmask;
 
     wire [2:0] mode   = pmode[2:0];
     wire       shiftm = (mode == PM_SHIFT);
+    wire       syncm  = (mode == PM_SYNC_MASTER);
+    wire       synss  = (mode == PM_SYNC_SLAVE);
+    wire       edgets = (mode == PM_EDGE_TS);
+    wire       syncx  = syncm | synss;
+    wire       xfer   = shiftm | syncx;            // modes that use the shift engine
+    wire       cpol   = pmode[7];
+    wire       cpha   = pmode[8];
     wire       lsb    = pmode[3];
     wire [3:0] kk     = (pmode[5:4] == 2'd0) ? 4'd1 : (pmode[5:4] == 2'd1) ? 4'd2 :
                         (pmode[5:4] == 2'd2) ? 4'd4 : 4'd8;
@@ -106,9 +130,19 @@ module pe_port (
     wire       busy = tx_act | rx_act | rx_wait;
     assign busy_o = busy;
 
-    wire        counting = tx_act | rx_act;
+    reg         hph;                            // SYNC: 1 between a leading and a trailing tick
+    reg         clkprev, e0prev;                // SYNC_SLAVE clock / EDGE_TS bit 0, last cycle
+    wire        counting = (tx_act | rx_act) && (shiftm | syncm);
     wire [19:0] nxt  = acc + 20'd16;
-    wire        tick = counting && (nxt >= per);
+    wire        div_tick = counting && (nxt >= per);
+    wire        clk_in   = inwin[pclk];
+    wire        clk_edge = synss && (tx_act | rx_act) && (clk_in != clkprev);
+    wire        tick     = div_tick || clk_edge;
+    // SHIFT: every tick samples, shifts and counts a group. SYNC: two ticks per group.
+    wire        grp_adv  = syncx ? (tick && hph) : tick;
+    wire        samp_ev  = syncx ? (tick && (cpha ? hph : !hph)) : tick;
+    wire        tx_shift = syncx ? (tick && (cpha ? (!hph && tbits != 5'd0) : hph)) : tick;
+    wire        e_edge   = edgets && rx_act && (inwin[0] != e0prev);
 
     // TX group on the shift pins
     reg  [7:0] tgrp;
@@ -122,7 +156,9 @@ module pe_port (
     end
     wire [15:0] kmask = (16'd1 << kk) - 16'd1;
     wire [15:0] shpins = tx_act ? {8'd0, tgrp} : (idle ? kmask : 16'd0);
-    wire [15:0] out_val = shiftm ? ((gout & ~kmask) | (shpins & kmask)) : gout;
+    wire [15:0] dat_val = xfer ? ((gout & ~kmask) | (shpins & kmask)) : gout;
+    wire [15:0] clkbit  = 16'd1 << pclk;
+    wire [15:0] out_val = syncm ? ((dat_val & ~clkbit) | ({16{cpol ^ hph}} & clkbit)) : dat_val;
     wire [3:0]  out_base = poutwin[3:0];
     wire [15:0] out_mask = (poutwin[8:4] >= 5'd16) ? 16'hFFFF : ((16'd1 << poutwin[8:4]) - 16'd1);
     // rotate left by base: pin j gets window bit (j - base) mod 16
@@ -148,9 +184,10 @@ module pe_port (
         end
     end
     wire [4:0]  bits_nx = tbits + {1'b0, kk};
-    wire        word_end = tick && (bits_nx >= nbits);
+    wire        word_end = grp_adv && (bits_nx >= nbits);
     wire [15:0] nmask = (nbits >= 5'd16) ? 16'hFFFF : ((16'd1 << nbits) - 16'd1);
-    wire [15:0] rx_word = lsb ? (rsr_sh >> (5'd16 - nbits)) : (rsr_sh & nmask);
+    wire [15:0] rsr_cur = samp_ev ? rsr_sh : rsr;      // SYNC CPHA=0 ends a word after its last sample
+    wire [15:0] rx_word = lsb ? (rsr_cur >> (5'd16 - nbits)) : (rsr_cur & nmask);
     function [15:0] tx_load;
         input [15:0] w;
         input [4:0]  n;
@@ -192,15 +229,28 @@ module pe_port (
     wire        stop    = stop_cmd;
 
     // CSR-side config write allowed?
-    wire cfg_csr = (csr_wa == 4'h0 || csr_wa == 4'h1 || csr_wa == 4'h2 || csr_wa == 4'h3 ||
+    wire cfg_csr = (csr_wa == 4'h0 || csr_wa == 4'h1 || csr_wa == 4'h2 || csr_wa == 4'h3 || csr_wa == 4'h5 ||
                     csr_wa == 4'h4 || csr_wa == 4'h6 || csr_wa == 4'h7);
+
+    // ---------------- WAIT edge watcher ----------------
+    reg        warmed, wseen, wfall, wtsr, wprev;
+    reg [3:0]  wpin;
+    wire       wcur  = pins_in[wpin];
+    wire       wedge = warmed && !wseen && (wfall ? (wprev && !wcur) : (!wprev && wcur));
+    assign w_armed = warmed;
+    assign w_key   = {wpin, wfall};
+    assign w_seen  = wseen;
+    assign pat_ok  = ((inwin ^ pmatch) & pmask) == 16'd0;
+    assign pt_o    = pt;
 
     integer i;
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             pmode <= 16'd0; pdiv <= 16'd1; pfrac <= 4'd0; poutwin <= 9'd0; pinwin <= 9'd0;
             pcount <= 5'd0; pstart <= 16'd0; pt <= 16'd0; gout <= 16'd0; goe <= 16'd0; pts <= 16'd0;
-            f_late <= 1'b0; f_under <= 1'b0; f_over <= 1'b0; f_cfgerr <= 1'b0;
+            f_late <= 1'b0; f_under <= 1'b0; f_over <= 1'b0; f_cfgerr <= 1'b0; f_tout <= 1'b0;
+            pclk <= 4'd0; pmatch <= 16'd0; pmask <= 16'd0; hph <= 1'b0; clkprev <= 1'b0; e0prev <= 1'b0;
+            warmed <= 1'b0; wseen <= 1'b0; wpin <= 4'd0; wfall <= 1'b0; wtsr <= 1'b0; wprev <= 1'b0;
             tx_hd <= 1'b0; rx_hd <= 1'b0; txn <= 2'd0; rxn <= 2'd0;
             for (i = 0; i < 2; i = i + 1) begin txf[i] <= 16'd0; rxf[i] <= 16'd0; end
             h1 <= 8'd0; h2 <= 8'd0;
@@ -215,12 +265,22 @@ module pe_port (
             h2 <= h1;
 
             // ---------------- divider and shifting ----------------
-            if (counting) acc <= tick ? nxt - per : nxt;
+            if (counting) acc <= div_tick ? nxt - per : nxt;
+            clkprev <= clk_in;
+            e0prev  <= inwin[0];
+            if (tick && syncx) hph <= ~hph;
 
-            if (tick) begin
-                tbits <= bits_nx;
-                if (tx_act) tsr <= tsr_sh;
-                if (rx_act) rsr <= rsr_sh;
+            if (grp_adv) tbits <= bits_nx;
+            if (tx_shift && tx_act) tsr <= tsr_sh;
+            if (samp_ev && rx_act)  rsr <= rsr_sh;
+
+            // EDGE_TS: every change of input window bit 0 is a timestamp word
+            if (e_edge) begin
+                pts   <= time16;
+                wdone <= wdone_nx;
+                if (rxn[1]) f_over <= 1'b1;
+                else        rx_push = 1'b1;
+                if (frame != 5'd0 && wdone_nx >= frame) rx_act <= 1'b0;
             end
 
             // RX start-edge wait
@@ -257,7 +317,7 @@ module pe_port (
                 end else begin
                     // RX only
                     if (more_rx) begin
-                        if (resync) begin
+                        if (resync && shiftm) begin
                             rx_act <= 1'b0;
                             rx_wait <= 1'b1;
                             acc <= 20'd0;
@@ -278,9 +338,10 @@ module pe_port (
                 wdone <= 5'd0;
                 acc   <= 20'd0;
                 rsr   <= 16'd0;
-                if (st_act == 2'd1) begin                     // RX
+                hph   <= 1'b0;
+                if (st_act == 2'd1 || edgets) begin           // RX (EDGE_TS: every START)
                     pts <= time16 + 16'd1;
-                    if (resync) rx_wait <= 1'b1;
+                    if (resync && shiftm) rx_wait <= 1'b1;
                     else        rx_act  <= 1'b1;
                 end else if (txn == 2'd0) begin               // TX / TXRX, empty FIFO
                     f_under <= 1'b1;
@@ -330,7 +391,7 @@ module pe_port (
             if (pctl_v) begin
                 case (pctl_act)
                     PCTL_STOP: begin
-                        tx_act <= 1'b0; rx_act <= 1'b0; rx_wait <= 1'b0; acc <= 20'd0;
+                        tx_act <= 1'b0; rx_act <= 1'b0; rx_wait <= 1'b0; acc <= 20'd0; hph <= 1'b0;
                         pv <= 1'b0; plate <= 1'b0;
                     end
                     PCTL_SETMODE: if (busy) f_cfgerr <= 1'b1; else pmode[7:0] <= pctl_imm;
@@ -349,6 +410,9 @@ module pe_port (
                         4'h2: pfrac   <= csr_wd[3:0];
                         4'h3: poutwin <= {csr_wd[8:2], 2'b00};   // base on a 4-pin boundary
                         4'h4: pinwin  <= csr_wd[8:0];
+                        4'h5: pclk    <= csr_wd[3:0];
+                        4'h8: pmatch  <= csr_wd;
+                        4'h9: pmask   <= csr_wd;
                         4'h6: pcount  <= csr_wd[9:5];
                         4'h7: pstart  <= csr_wd;
                         4'hC: gout    <= csr_wd;
@@ -364,20 +428,37 @@ module pe_port (
                 if (pctl_imm[0]) f_late   <= 1'b0;
                 if (pctl_imm[1]) f_under  <= 1'b0;
                 if (pctl_imm[2]) f_over   <= 1'b0;
+                if (pctl_imm[5]) f_tout   <= 1'b0;
                 if (pctl_imm[6]) f_cfgerr <= 1'b0;
             end
             if (csr_we && csr_wa == 4'hB) begin
                 if (csr_wd[8])  f_late   <= 1'b0;
                 if (csr_wd[9])  f_under  <= 1'b0;
                 if (csr_wd[10]) f_over   <= 1'b0;
+                if (csr_wd[13]) f_tout   <= 1'b0;
                 if (csr_wd[14]) f_cfgerr <= 1'b0;
             end
             // re-apply this cycle's sets so that a set wins over a clear
             if (timed_acc && late) f_late <= 1'b1;
             if (word_end && rx_act && rxn[1]) f_over <= 1'b1;
             if (word_end && tx_act && more_tx && txn == 2'd0 && frame != 5'd0) f_under <= 1'b1;
-            if (st_now && !stop && st_act != 2'd1 && txn == 2'd0) f_under <= 1'b1;
+            if (st_now && !stop && st_act != 2'd1 && !edgets && txn == 2'd0) f_under <= 1'b1;
+            if (e_edge && rxn[1]) f_over <= 1'b1;
             if ((pctl_v && pctl_act == PCTL_SETMODE && busy) || (csr_we && cfg_csr && busy)) f_cfgerr <= 1'b1;
+
+            // ---------------- WAIT watcher, level TS, timeout ----------------
+            wprev <= wcur;
+            if (wedge) begin
+                wseen <= 1'b1;
+                if (wtsr) pts <= time16;
+            end
+            if (w_arm) begin
+                warmed <= 1'b1; wseen <= 1'b0; wpin <= w_pin; wfall <= w_fall; wtsr <= w_ts;
+                wprev  <= pins_in[w_pin];
+            end
+            if (w_clr || !run_i) begin warmed <= 1'b0; wseen <= 1'b0; end
+            if (w_tsnow) pts <= time16;
+            if (w_to) f_tout <= 1'b1;
 
             // ---------------- FIFO bookkeeping ----------------
             if (pctl_v && pctl_act == PCTL_FLUSH) begin
@@ -389,14 +470,14 @@ module pe_port (
                 txn <= txn_n;
                 rxn_n = rxn;
                 if (pull_v) begin rx_hd <= ~rx_hd; rxn_n = rxn_n - 2'd1; end
-                if (rx_push) begin rxf[rx_hd ^ rxn[0]] <= rx_word; rxn_n = rxn_n + 2'd1; end
+                if (rx_push) begin rxf[rx_hd ^ rxn[0]] <= edgets ? time16 : rx_word; rxn_n = rxn_n + 2'd1; end
                 rxn <= rxn_n;
             end
         end
     end
 
     assign pts_o = pts;
-    wire [15:0] pstat = {1'b0, f_cfgerr, 3'b000, f_over, f_under, f_late, pv, busy, 1'b0, rxn, 1'b0, txn};
+    wire [15:0] pstat = {1'b0, f_cfgerr, f_tout, 2'b00, f_over, f_under, f_late, pv, busy, 1'b0, rxn, 1'b0, txn};
 
     always @(*) begin
         case (csr_ra)
@@ -405,6 +486,9 @@ module pe_port (
             4'h2: csr_rd = {12'd0, pfrac};
             4'h3: csr_rd = {7'd0, poutwin};
             4'h4: csr_rd = {7'd0, pinwin};
+            4'h5: csr_rd = {12'd0, pclk};
+            4'h8: csr_rd = pmatch;
+            4'h9: csr_rd = pmask;
             4'h6: csr_rd = {6'd0, pcount, 5'd0};
             4'h7: csr_rd = pstart;
             4'hA: csr_rd = pts;
