@@ -59,7 +59,8 @@ module host_spi (
 
     reg  [2:0]  bitc;
     reg  [7:0]  rx_sr, tx_sr;
-    reg  [4:0]  idx;          // bytes received (saturates at 31; streaming uses parity only)
+    reg  [4:0]  idx;          // bytes received; after 31 it alternates 30/31 so the parity that
+                              // streaming uses keeps matching the byte number
     reg         rx_stb;
     reg  [7:0]  rx_byte;
     assign miso = tx_sr[7];
@@ -141,7 +142,7 @@ module host_spi (
 
             // ---------------- byte level ----------------
             if (rx_stb) begin
-                if (idx != 5'd31) idx <= idx + 5'd1;
+                idx <= (idx == 5'd31) ? 5'd30 : idx + 5'd1;
                 if (idx == 5'd0) cmd <= rx_byte;
                 if (idx == 5'd1) arg1 <= rx_byte;
                 if (idx == 5'd2) arg2 <= rx_byte;
