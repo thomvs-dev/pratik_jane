@@ -8,6 +8,7 @@ RTL acknowledged them, and then:
   * registers, PCs, flags, ILLEGAL, event flags, mailbox state and all of DMEM must
     match after the run.
 """
+import bisect
 import os
 import random
 import sys
@@ -31,11 +32,43 @@ SEED_OFFSET = int(os.environ.get("LOCKSTEP_SEED_OFFSET", "0"))   # rerun one fai
 CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
+PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x27, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
+
+
+def pin_stim(seed):
+    """Input space stimulus: a new random value every 4 to 40 cycles, as a function of the cycle."""
+    rng = random.Random(seed * 7919 + 17)
+    edges, vals = [0], [rng.getrandbits(16)]
+    cache = {}
+
+    def f(n):
+        if n in cache:
+            return cache[n]
+        while edges[-1] <= n:
+            edges.append(edges[-1] + rng.randint(4, 40))
+            vals.append(rng.getrandbits(16))
+        i = bisect.bisect_right(edges, n) - 1
+        cache[n] = vals[i]
+        return vals[i]
+    return f
+
+
+def loopback(stim, outs):
+    """Input space for cycle n: I0-I7 = pins_out O0-O7 of cycle n-2 (the top level's
+    synchroniser delay), I8-I15 = stimulus. `outs` maps cycle -> pins_out."""
+    def f(n):
+        return (stim(n) & 0xFF00) | (outs.get(n - 2, 0) & 0xFF)
+    return f
+
+
 class Bench:
-    def __init__(self, dut):
+    def __init__(self, dut, pins=None):
         self.dut = dut
         self.events = []          # (cycle, kind, arg) for the model
         self.trace = []
+        self.pins = pins          # callable cycle -> input space value, or None
+        self.pin_trace = []
+        self.outs = {}            # cycle -> pins_out (for loopback stimulus)
 
     async def start(self, clock=True):
         d = self.dut
@@ -48,14 +81,26 @@ class Bench:
         for _ in range(3):
             await RisingEdge(d.clk)
         await FallingEdge(d.clk)
+        d.pins_in.value = 0
         d.rst.value = 0
         cocotb.start_soon(self.monitor())
+        if self.pins:
+            cocotb.start_soon(self.drive_pins())
+
+    async def drive_pins(self):
+        d = self.dut
+        while True:
+            await FallingEdge(d.clk)
+            d.pins_in.value = self.pins(int(d.time_now.value))
 
     async def monitor(self):
         d = self.dut
         while True:
             await RisingEdge(d.clk)
             await ReadOnly()
+            if not int(d.rst.value):
+                self.pin_trace.append((int(d.time_now.value), int(d.pins_out.value), int(d.pins_oe.value)))
+                self.outs[self.pin_trace[-1][0]] = self.pin_trace[-1][1]
             if int(d.t_valid.value):
                 self.trace.append((int(d.t_cycle.value), int(d.t_thread.value), int(d.t_pc.value),
                                    int(d.t_insn.value), bool(int(d.t_blocked.value)),
@@ -125,14 +170,29 @@ class Bench:
         st["evf"] = (await self.op(D_CSR_RD, addr=K.CSR_EVFLAGS))[0]
         st["mfull"] = (await self.op(D_CSR_RD, addr=K.CSR_MBSTAT))[0]
         st["dmem"] = [(await self.op(D_DMEM_RD, addr=a))[0] for a in range(1024)]
+        # ports keep running while the threads are halted: remember when each value was read
+        st["port"] = []
+        for t in range(4):
+            for a in PORT_CSRS:
+                v, _, when = await self.op(D_CSR_RD, thread=t, addr=a)
+                st["port"].append((when - 1, t, a, v))       # value of the cycle before the ack
+        st["pinown"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_PINOWN_LO, K.CSR_PINOWN_HI)]
         return st
 
 
-def replay(model, events, end):
-    """Run the model to cycle `end`, applying host events at their RTL cycles."""
+def replay(model, events, end, st=None):
+    """Run the model to cycle `end`, applying host events at their RTL cycles. Port CSR
+    reads in st["port"] are sampled from the model at the cycle the RTL read them."""
     ev = sorted(events, key=lambda e: e[0])
+    probes = sorted(st["port"]) if st and "port" in st else []
+    model.port_probe = []
+    j = 0
     i = 0
     while model.now < end:
+        while j < len(probes) and probes[j][0] <= model.now:
+            c, t, a, v = probes[j]
+            model.port_probe.append((c, t, a, v, model.ports[t].csr_read(a, 0)))
+            j += 1
         while i < len(ev) and ev[i][0] <= model.now:
             t, kind, arg = ev[i]
             if kind == "run":
@@ -169,7 +229,22 @@ def compare(model, st, rtl_trace, log):
     assert st["mfull"] == sum(int(f) << i for i, f in enumerate(model.mfull)), "mailbox full bits"
     bad = [a for a in range(1024) if st["dmem"][a] != model.dmem[a]]
     assert not bad, f"DMEM differs at {bad[:8]}"
+    for c, t, a, rv, mv in getattr(model, "port_probe", []):
+        assert rv == mv, f"T{t} port CSR {a:#x} at cycle {c}: rtl {rv:#06x} model {mv:#06x}"
+    assert st["pinown"] == [model.pinown & 0xFFFF, model.pinown >> 16], "PINOWN"
     log.info("lockstep OK: %d retire records, %d blocked", len(mt), sum(r.blocked for r in model.trace))
+
+
+def compare_pins(model, rtl_pins):
+    mp = {c: (o, e) for c, o, e in model.pin_trace}
+    n = 0
+    for c, o, e in rtl_pins:
+        if c in mp:
+            n += 1
+            assert mp[c] == (o, e), (f"pins differ at cycle {c}: rtl out {o:04x} oe {e:04x} "
+                                     f"model out {mp[c][0]:04x} oe {mp[c][1]:04x}")
+    assert n > 0
+    return n
 
 
 # ---------------------------------------------------------------- random programs
@@ -182,7 +257,100 @@ def random_insn(rng):
         w = (w & ~(7 << 6)) | (rng.choice([0, 1]) << 6)    # reuse a couple of base registers
     if op == K.OP_SYS and sub == K.SYS_WAITT and rng.random() < 0.7:
         w = (w & 0xFFF8) | 0               # r0, often a small value: short waits
+    if op == K.OP_CSR and rng.random() < 0.5:   # port and pin CSRs
+        w = (w & 0xFF00) | rng.choice([0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x27, 0x2A, 0x2B,
+                                       0x2C, 0x2D, 0x2E, 0x2F, 0x70, 0x71])
+    if op == K.OP_SYS and sub in (K.SYS_SEV, K.SYS_CEV) and rng.random() < 0.5:
+        w = (w & 0xF0FF) | rng.choice([K.SYS_PUSH, K.SYS_PULL, K.SYS_SETPT, K.SYS_GETTS]) << 8
+    if op == K.OP_SYS and (w >> 8 & 15) in (K.SYS_PUSH, K.SYS_PULL) and rng.random() < 0.8:
+        w |= 0x80                          # mostly non-blocking: keep threads moving
     return w
+
+
+def port_program(rng, t):
+    """Structured random port program for thread t (assembly text, base t*256)."""
+    base = t * 256
+    L = [f"ldi r0, {t * 64}"]
+    if t == 0:                    # thread 0 hands out the pins: mostly 2 per port on uio, rest random
+        own = 0
+        for j in range(14):
+            o = (j // 2) % 4 if j < 8 and rng.random() < 0.8 else rng.randrange(4)
+            own |= o << 2 * j
+        L += [f"ldi r1, {own & 0xFF}", f"ldih r1, {own >> 8 & 0xFF}", "csrw r1, PINOWN_LO"]
+        L += [f"ldi r1, {own >> 16 & 0xFF}", f"ldih r1, {own >> 24 & 0xFF}", "csrw r1, PINOWN_HI"]
+    L.append("top:")
+
+    def lit(reg, v):
+        return [f"ldi {reg}, {v & 0xFF}", f"ldih {reg}, {v >> 8 & 0xFF}"]
+
+    def cfg():
+        mode = rng.choice([0, 1, 1, 1])
+        k = rng.choice([0, 0, 0, 1, 2, 3])
+        pm = (mode | rng.getrandbits(1) << 3 | k << 4 | rng.getrandbits(1) << 9 |
+              rng.getrandbits(1) << 10 | rng.getrandbits(1) << 12 | rng.getrandbits(1) << 13 |
+              rng.getrandbits(1) << 14)
+        out = []
+        out += lit("r1", pm) + ["csrw r1, PMODE"]
+        out += lit("r1", rng.choice([0, 1, 1, 2, 3, 5])) + ["csrw r1, PDIV"]
+        out += [f"ldi r1, {rng.randrange(16)}", "csrw r1, PFRAC"]
+        ob = 2 * t if rng.random() < 0.7 else rng.randrange(16)
+        out += lit("r1", rng.randrange(1, 17) << 4 | ob) + ["csrw r1, POUTWIN"]
+        ib = rng.randrange(8) if rng.random() < 0.8 else rng.randrange(16)
+        out += lit("r1", rng.randrange(1, 17) << 4 | ib) + ["csrw r1, PINWIN"]
+        out += lit("r1", rng.choice([0, 1, 2, 3]) << 5) + ["csrw r1, PCOUNT"]
+        out += [f"ldi r1, {rng.choice([0, 1, 1, 2])}", "csrw r1, PSTART"]
+        return out
+
+    def op():
+        c = rng.randrange(14)
+        n = rng.randint(1, 16)
+        if c == 0:
+            return lit("r2", rng.getrandbits(16)) + [rng.choice(["push r2", "pushnb r2", "pushnb r2"])]
+        if c == 1:
+            kind = rng.choice(['start_tx', 'start_tx', 'start_rx', 'start_rx', 'start_txrx'])
+            pre = []
+            if kind != "start_rx":
+                for _ in range(rng.randint(0, 3)):
+                    pre += lit("r2", rng.getrandbits(16)) + ["pushnb r2"]
+            return pre + [f"{kind}{rng.choice(['', '', '.t'])} {n}"]
+        if c == 2:
+            return ["gett r3", f"addi r3, r3, {rng.randint(-4, 31)}", "setpt r3"]
+        if c == 3:
+            k = rng.choice(["setp", "setoe"])
+            return [f"{k}{rng.choice(['', '.t'])} {rng.getrandbits(8)}"]
+        if c == 4:
+            return lit("r2", rng.getrandbits(16)) + [f"outp{rng.choice(['', '.t'])} r2"]
+        if c == 5:
+            return ["pullnb r4", f"st r4, [r0+{rng.randrange(64)}]"]
+        if c == 6:
+            return ["csrr r5, PSTAT", f"st r5, [r0+{rng.randrange(64)}]"]
+        if c == 7:
+            return ["getts r6", f"st r6, [r0+{rng.randrange(64)}]"]
+        if c == 8:
+            return [rng.choice(["stop", "flush", "clrflags 255", f"setmode {rng.getrandbits(8)}"])]
+        if c == 9:
+            return ["inp r7", f"st r7, [r0+{rng.randrange(64)}]"]
+        if c == 10:
+            return [f"ldi r5, {rng.randint(1, 30)}", f"d{len(L)}_{rng.getrandbits(20)}:", ]
+        if c == 11:
+            return ["csrr r5, PIN", f"st r5, [r0+{rng.randrange(64)}]"]
+        if c == 12:
+            return lit("r1", rng.getrandbits(16)) + [rng.choice(["csrw r1, POUT", "csrw r1, POE", "csrw r1, PT",
+                                                                  "csrw r1, PSTAT", "csrw r1, PDIV"])]
+        return ["pull r4", f"st r4, [r0+{rng.randrange(64)}]"] if rng.random() < 0.3 else ["nop"]
+
+    for _ in range(rng.randint(1, 3)):
+        L += cfg()
+        for _ in range(rng.randint(6, 16)):
+            ins = op()
+            if ins[-1].endswith(":"):             # delay loop
+                lab = ins[-1][:-1]
+                L += [ins[0], f"{lab}:", f"djnz r5, {lab}"]
+            else:
+                L += ins
+    L.append("jmp top")
+    return "\n".join(L), base
+
 
 
 def random_table(rng):
@@ -210,6 +378,7 @@ async def lockstep_case(bench, rng, use_table, log):
     model.imem, model.dmem = list(imem), list(dmem)
     model.regs = [list(r) for r in regs]
     model.idx0 = 1
+    model.pins_in = bench.pins
     pcs = [rng.randrange(1024) for _ in range(4)]
     await bench.load(imem, dmem, regs)
     for t in range(4):
@@ -232,15 +401,60 @@ async def lockstep_case(bench, rng, use_table, log):
     await bench.wait(8)
     st = await bench.readback()
     end = await bench.now()
-    replay(model, bench.events, end)
+    replay(model, bench.events, end, st)
     compare(model, st, bench.trace, log)
+    log.info("pins matched on %d cycles", compare_pins(model, bench.pin_trace))
+
+
+async def port_lockstep_case(bench, rng, log):
+    imem = [0] * 1024
+    pcs = []
+    for t in range(4):
+        src, base = port_program(rng, t)
+        prog = assemble(src, base=base)
+        assert max(prog) < base + 256, "port program too long"
+        for a, w in prog.items():
+            imem[a] = w
+        pcs.append(base)
+    model = Model()
+    model.imem = list(imem)
+    model.idx0 = 1
+    mouts = {}
+    model.pins_in = loopback(bench.stim, mouts)
+    model.pin_hook = mouts
+    await bench.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
+    for t in range(4):
+        await bench.op(D_REG_WR, thread=t, addr=8, wdata=pcs[t])
+        model.pc[t] = pcs[t]
+    if rng.random() < 0.5:
+        await bench.load_table(*random_table(rng))
+    await bench.run(0xF)
+    await bench.wait(CYCLES)
+    await bench.halt(0xF)
+    await bench.wait(8)
+    st = await bench.readback()
+    end = await bench.now()
+    replay(model, bench.events, end, st)
+    compare(model, st, bench.trace, log)
+    log.info("pins matched on %d cycles", compare_pins(model, bench.pin_trace))
+
+
+@cocotb.test()
+async def test_lockstep_ports(dut):
+    """X1 for R3: structured random port programs on all four threads, pins compared every cycle."""
+    for seed in range(SEEDS):
+        b = Bench(dut)
+        b.stim = pin_stim(3000 + SEED_OFFSET + seed)
+        b.pins = loopback(b.stim, b.outs)
+        await b.start(clock=seed == 0)
+        await port_lockstep_case(b, random.Random(3000 + SEED_OFFSET + seed), dut._log)
 
 
 @cocotb.test()
 async def test_lockstep_identity(dut):
     """X1: random programs on the reset (v2) schedule."""
     for seed in range(SEEDS // 2):
-        b = Bench(dut)
+        b = Bench(dut, pin_stim(1000 + SEED_OFFSET + seed))
         await b.start(clock=seed == 0)
         await lockstep_case(b, random.Random(1000 + SEED_OFFSET + seed), False, dut._log)
 
@@ -249,7 +463,7 @@ async def test_lockstep_identity(dut):
 async def test_lockstep_tables(dut):
     """X1 + T-SCHED: random programs over random valid slot tables, with borrowing."""
     for seed in range(SEEDS):
-        b = Bench(dut)
+        b = Bench(dut, pin_stim(2000 + SEED_OFFSET + seed))
         await b.start(clock=seed == 0)
         await lockstep_case(b, random.Random(2000 + SEED_OFFSET + seed), True, dut._log)
 
@@ -283,7 +497,7 @@ async def run_prog(dut, src_per_thread, cycles=400, table=None, regs=None):
     await b.halt(0xF)
     await b.wait(8)
     st = await b.readback()
-    replay(model, b.events, await b.now())
+    replay(model, b.events, await b.now(), st)
     compare(model, st, b.trace, dut._log)
     return st, b
 
@@ -469,7 +683,7 @@ async def test_borrowing(dut):
         await b.halt(0xF)
         await b.wait(8)
         st = await b.readback()
-        replay(model, b.events, await b.now())
+        replay(model, b.events, await b.now(), st)
         compare(model, st, b.trace, dut._log)
         # per-thread issue counts over a steady window of 4 * 50 cycles
         recs = [r for r in b.trace if 200 <= r[0] - b.events[-2][0] < 400]

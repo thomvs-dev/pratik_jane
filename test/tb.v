@@ -23,8 +23,13 @@ module tb ();
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
 
+  // UART helpers for test_uart: ui[0] comes from uart_rx (idle high), and uart_tx is
+  // uio[0] with a pull-up while the pin is not driven.
+  reg  uart_rx = 1'b1;
+  wire uart_tx = uio_oe[0] ? uio_out[0] : 1'b1;
+
   tt_um_thomvs_pe user_project (
-      .ui_in  (ui_in),    // Dedicated inputs
+      .ui_in  ({ui_in[7:1], uart_rx}),  // Dedicated inputs (ui[0] = UART RX in tests)
       .uo_out (uo_out),   // Dedicated outputs
       .uio_in (uio_in),   // IOs: Input path
       .uio_out(uio_out),  // IOs: Output path

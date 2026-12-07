@@ -50,7 +50,12 @@ module pe_core #(
     output reg  [15:0] h_rdata,
 
     output wire [3:0]  running_o,
-    output wire        attn
+    output wire        attn,
+
+    // pins (docs/ports.md): synchronised input space I0-I15, outputs O0-O13
+    input  wire [15:0] pins_in,
+    output reg  [13:0] pins_out,
+    output reg  [13:0] pins_oe
 
 `ifdef PEFI
     ,
@@ -95,6 +100,7 @@ module pe_core #(
     reg         borrow_en;
     reg         sched_err_run;                 // sticky: write while running (SC-11)
     reg         sched_restart;
+    reg  [27:0] pinown;                        // 2 bits per output pin O0-O13 (docs/ports.md)
 
     assign running_o = running;
     assign attn = 1'b0;                        // ATTN sources arrive with the debug unit (R4)
@@ -156,6 +162,7 @@ module pe_core #(
     reg [15:0] ex_insn;
     reg [15:0] ex_a, ex_b, ex_mb;
     reg        mfull_at_rd_ex;           // RECV/SEND: mailbox state seen in RD
+    reg        ex_pok;                   // PUSH/PULL: FIFO ready in RD (NB failure otherwise)
     // WB
     reg        wb_we, wb_load, wb_half;
     reg [1:0]  wb_thread;
@@ -215,12 +222,28 @@ module pe_core #(
     wire       c_rd   = fc[rd_thread];
     wire [15:0] tdiff = time_r[15:0] - va;     // WAITT: release when TIME - T >= 0 (signed)
 
+    // ------------------------------------------------------------------
+    // Ports (one per thread, docs/ports.md): status for the RD stage
+    // ------------------------------------------------------------------
+    wire [3:0]  p_txfull, p_rxempty, p_busy, p_pend, p_pstart, p_start_t;
+    wire [15:0] p_pull [0:3];
+    wire [15:0] p_inwin [0:3];
+    wire [15:0] p_pts [0:3];
+    wire [15:0] p_csr [0:3];
+    wire [15:0] p_oval [0:3];
+    wire [15:0] p_ooe [0:3];
+    wire [3:0]  p_obase [0:3];
+    wire [4:0]  p_ocnt [0:3];
+    wire        pctl_start_rd = op_rd == OP_PCTL && rd_insn[11:10] == 2'b00 && rd_insn[9:8] != 2'b11;
+    wire        pctl_timed_rd = pctl_start_rd && rd_insn[5] && p_start_t[rd_thread];
+    wire        pins_timed_rd = op_rd == OP_PINS && rd_insn[9] && rd_insn[11:10] != PINS_INP;
+
     reg        blk;        // instruction blocks: retried at the thread's next issue
     reg [2:0]  blk_why;
     reg [9:0]  rd_npc;
-    reg        wev_clr, send_go, ill_rd;
+    reg        wev_clr, send_go, ill_rd, port_ok;
     always @(*) begin
-        blk = 1'b0; blk_why = BLK_NONE; wev_clr = 1'b0; send_go = 1'b0; ill_rd = 1'b0;
+        blk = 1'b0; blk_why = BLK_NONE; wev_clr = 1'b0; send_go = 1'b0; ill_rd = 1'b0; port_ok = 1'b1;
         rd_npc = seq_pc;
         case (op_rd)
             OP_SYS: case (sub_rd)
@@ -232,8 +255,24 @@ module pe_core #(
                                if (!nb_rd) begin blk = 1'b1; blk_why = BLK_SEND; end
                            end else send_go = 1'b1;
                 SYS_RECV:  if (!mfull[rd_thread] && !nb_rd) begin blk = 1'b1; blk_why = BLK_RECV; end
+                SYS_PUSH:  if (p_txfull[rd_thread]) begin
+                               port_ok = 1'b0;
+                               if (!nb_rd) begin blk = 1'b1; blk_why = BLK_PORT; end
+                           end
+                SYS_PULL:  if (p_rxempty[rd_thread]) begin
+                               port_ok = 1'b0;
+                               if (!nb_rd) begin blk = 1'b1; blk_why = BLK_PORT; end
+                           end
                 default: ;
             endcase
+            OP_PINS: if (pins_timed_rd && p_pend[rd_thread]) begin blk = 1'b1; blk_why = BLK_PORT; end
+            OP_PCTL: begin
+                if (rd_insn[11:8] >= 4'd10) ill_rd = 1'b1;
+                if (pctl_start_rd && (p_busy[rd_thread] || p_pstart[rd_thread] ||
+                                      (pctl_timed_rd && p_pend[rd_thread]))) begin
+                    blk = 1'b1; blk_why = BLK_PORT;
+                end
+            end
             OP_MOVG: if (rd_insn[2]) ill_rd = 1'b1;
             OP_BCC: begin
                 case (rd_insn[11:10])
@@ -276,6 +315,7 @@ module pe_core #(
             OP_MOVG: pd_rb = if_insn[11:9];                // CMP rd, rs
             OP_ST:   pd_rb = if_insn[11:9];                // store data
             OP_CSR:  pd_ra = if_insn[10:8];
+            OP_PINS: pd_ra = if_insn[2:0];                 // OUTP rs
             OP_CRC:  pd_ra = if_insn[10:8];
             default: ;
         endcase
@@ -348,8 +388,15 @@ module pe_core #(
                     else begin we = 1'b1; res = ex_mb; recv_go = 1'b1; wc = ex_insn[7]; nc = 1'b0; end
                 end
                 SYS_MATCH: begin we = 1'b1; res = 16'd0; wz = 1'b1; nz = 1'b1; end  // SC-17, HAS_MATCH=0
+                SYS_GETTS: begin we = 1'b1; res = p_pts[ex_thread]; end
+                SYS_PUSH:  if (ex_insn[7]) begin wc = 1'b1; nc = !ex_pok; end
+                SYS_PULL:  begin
+                    if (ex_pok) begin we = 1'b1; res = p_pull[ex_thread]; end
+                    if (ex_insn[7]) begin wc = 1'b1; nc = !ex_pok; end
+                end
                 default: ;
             endcase
+            OP_PINS: if (ex_insn[11:10] == PINS_INP) begin we = 1'b1; res = p_inwin[ex_thread]; end
             OP_ALU: begin
                 we = 1'b1; wz = 1'b1; wc = 1'b1;
                 case (ex_insn[2:0])
@@ -397,7 +444,7 @@ module pe_core #(
         if (!ex_valid) begin we = 1'b0; wz = 1'b0; wc = 1'b0; sev = 1'b0; cev = 1'b0; recv_go = 1'b0; end
     end
     wire [2:0] wdst = (op_ex == OP_JMP) ? 3'd7 :
-                      (op_ex == OP_SYS) ? ex_insn[2:0] :
+                      (op_ex == OP_SYS || op_ex == OP_PINS) ? ex_insn[2:0] :
                       (op_ex == OP_CSR) ? ex_insn[10:8] : rd_ex;
 
 
@@ -469,7 +516,9 @@ module pe_core #(
             CSR_SCHED_TAB2: csr_rd = {2'd0, tab[35:30], 2'd0, tab[29:24]};
             CSR_SCHED_TAB3: csr_rd = {2'd0, tab[47:42], 2'd0, tab[41:36]};
             CSR_SCHED_STAT: csr_rd = sched_stat;
-            default:        csr_rd = 16'd0;
+            CSR_PINOWN_LO:  csr_rd = pinown[15:0];
+            CSR_PINOWN_HI:  csr_rd = {4'd0, pinown[27:16]};
+            default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] : 16'd0;
         endcase
     end
 
@@ -516,7 +565,7 @@ module pe_core #(
             rd_thread <= 2'd0; rd_slot <= 3'd0; rd_ra <= 3'd0; rd_rb <= 3'd0; rd_pc <= 10'd0; rd_insn <= 16'd0;
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
-            mfull_at_rd_ex <= 1'b0;
+            mfull_at_rd_ex <= 1'b0; ex_pok <= 1'b0; pinown <= 28'd0;
             wb_thread <= 2'd0; wb_rd <= 3'd0; wb_res <= 16'd0; wb_half <= 1'b0;
             running <= 4'd0; step_pend <= 4'd0; blocked <= 4'd0; illegal <= 4'd0; run_refused <= 4'd0;
             fz <= 4'd0; fc <= 4'd0; mfull <= 4'd0; fvalid <= 4'd0;
@@ -581,6 +630,7 @@ module pe_core #(
             ex_b      <= vb;
             ex_mb     <= mbox[rd_thread];
             mfull_at_rd_ex <= (op_rd == OP_SYS && sub_rd == SYS_SEND) ? mfull[st_rd] : mfull[rd_thread];
+            ex_pok    <= port_ok;
 
             // ---------------- EX ----------------
             if (wz) fz[ex_thread] <= nz;
@@ -588,6 +638,8 @@ module pe_core #(
             if (recv_go) mfull[ex_thread] <= 1'b0;
             if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[0])
                 illegal[ex_thread] <= 1'b0;
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
 
             // ---------------- EX -> WB ----------------
             wb_we     <= we;
@@ -624,8 +676,10 @@ module pe_core #(
                     D_IMEM_RD: if (h_imem_go) begin h_rdpend_i <= 1'b1; h_rdhalf <= h_addr[0]; h_wait <= 9'd0; end
                     D_DMEM_RD: if (h_dmem_go) begin h_rdpend_d <= 1'b1; h_rdhalf <= h_addr[0]; h_wait <= 9'd0; end
                     D_CSR_RD: if (!csr_ex) begin h_rdata <= csr_rd; h_ack <= 1'b1; end
-                    D_CSR_WR: begin
+                    D_CSR_WR: if (!csr_ex) begin
                         h_ack <= 1'b1;
+                        if (h_addr[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= h_wdata;
+                        if (h_addr[7:0] == CSR_PINOWN_HI) pinown[27:16] <= h_wdata[11:0];
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
                             if (any_run) begin
                                 sched_err_run <= 1'b1;               // SC-11
@@ -727,6 +781,49 @@ module pe_core #(
         else for (ie = 0; ie < 8; ie = ie + 1) begin
             if (sev && ex_insn[2:0] == ie[2:0]) evf[ie] <= 1'b1;
             else if ((cev && ex_insn[2:0] == ie[2:0]) || (wev_clr && f_rd == ie[2:0])) evf[ie] <= 1'b0;
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // Ports: EX commands, CSR access, pin mux (docs/ports.md)
+    // ------------------------------------------------------------------
+    wire h_csr_wr = h_req && !h_ack && !h_rdpend_i && !h_rdpend_d && h_cmd == D_CSR_WR && !csr_ex;
+    wire ex_sys   = ex_valid && op_ex == OP_SYS;
+    genvar gp;
+    generate for (gp = 0; gp < 4; gp = gp + 1) begin : g_port
+        wire me    = ex_valid && ex_thread == gp;
+        wire t_csr = csr_ex && ex_insn[11] && ex_thread == gp && ex_insn[7:4] == 4'h2;
+        wire h_pcw = h_csr_wr && h_thread == gp && h_addr[7:4] == 4'h2;
+        pe_port u_port (
+            .clk(clk), .rst(rst), .time16(time_r[15:0]), .pins_in(pins_in),
+            .push_v(me && ex_sys && sub_ex == SYS_PUSH && ex_pok), .push_d(ex_a),
+            .pull_v(me && ex_sys && sub_ex == SYS_PULL && ex_pok),
+            .pins_v(me && op_ex == OP_PINS && ex_insn[11:10] != PINS_INP),
+            .pins_kind(ex_insn[11:10]), .pins_t(ex_insn[9]),
+            .pins_d(ex_insn[11:10] == PINS_OUTP ? ex_a : {8'd0, ex_insn[7:0]}),
+            .pctl_v(me && op_ex == OP_PCTL), .pctl_act(ex_insn[11:8]), .pctl_imm(ex_insn[7:0]),
+            .setpt_v(me && ex_sys && sub_ex == SYS_SETPT), .setpt_d(ex_a),
+            .csr_we(t_csr || h_pcw), .csr_wa(t_csr ? ex_insn[3:0] : h_addr[3:0]),
+            .csr_wd(t_csr ? ex_a : h_wdata), .csr_ra(csr_a[3:0]),
+            .pull_d(p_pull[gp]), .inwin(p_inwin[gp]), .pts_o(p_pts[gp]), .csr_rd(p_csr[gp]),
+            .tx_full(p_txfull[gp]), .rx_empty(p_rxempty[gp]), .busy_o(p_busy[gp]),
+            .pend_v_o(p_pend[gp]), .pend_start_o(p_pstart[gp]), .start_at_t(p_start_t[gp]),
+            .out_val(p_oval[gp]), .out_oe(p_ooe[gp]), .out_base(p_obase[gp]), .out_cnt(p_ocnt[gp]));
+    end endgenerate
+
+    // pin mux: pin j drives its owner's window bit (j - base) mod 16 when inside the window
+    integer pj;
+    reg [1:0] own;
+    reg [3:0] wb;
+    always @(*) begin
+        pins_out = 14'd0; pins_oe = 14'd0; own = 2'd0; wb = 4'd0;
+        for (pj = 0; pj < 14; pj = pj + 1) begin
+            own = pinown[2*pj +: 2];
+            wb  = pj[3:0] - p_obase[own];
+            if ({1'b0, wb} < p_ocnt[own]) begin
+                pins_out[pj] = p_oval[own][wb];
+                pins_oe[pj]  = p_ooe[own][wb];
+            end
         end
     end
 
