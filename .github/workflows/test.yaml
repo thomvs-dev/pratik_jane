@@ -1,0 +1,61 @@
+name: test
+on: [push, workflow_dispatch]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Install iverilog and verilator
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y iverilog verilator
+
+      - name: Setup python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Python packages
+        shell: bash
+        run: pip install -r test/requirements.txt pyyaml
+
+      - name: Generated files up to date (S7)
+        run: python tools/gen.py --check
+
+      - name: Lint (Verilator)
+        run: |
+          cd src
+          verilator --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME -I. \
+            --top-module tt_um_thomvs_pe tt_um_thomvs_pe.v pe_core.v pe_sched.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
+
+      - name: Core tests (directed + lockstep against the model)
+        run: |
+          cd test
+          make -f Makefile.core clean
+          LOCKSTEP_SEEDS=24 LOCKSTEP_CYCLES=3000 make -f Makefile.core
+          python -m cocotb_tools.check_results results_core.xml
+
+      - name: Top-level tests (host SPI, IHP SRAM model)
+        run: |
+          cd test
+          make clean
+          make
+          python -m cocotb_tools.check_results results.xml
+
+      - name: Test Summary
+        uses: test-summary/action@v2.4
+        with:
+          paths: "test/results*.xml"
+        if: always()
+
+      - name: upload waveform and test results
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: |
+            test/tb.fst
+            test/results*.xml

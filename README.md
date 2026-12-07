@@ -4,7 +4,7 @@ An open-source, reprogrammable protocol emulator for the Jane Street protocol em
 
 The chip is a small multithreaded CPU whose instruction set and I/O ports are built for reading pins, writing pins and hitting exact timing. UART, SPI and I2C are firmware, not fixed logic. Low-speed USB and 10BASE-T transmit are stretch goals.
 
-> **Status:** architecture and plan only. No RTL yet. The first milestone is hardening one thread, one port and one SRAM macro through the Tiny Tapeout flow (due 28 Oct 2026).
+> **Status (6 Dec 2026):** first RTL is in: the v3 core with the programmable slot table, the host SPI interface and both SRAM macros, with a cycle-level model and lockstep tests. Timed ports, CRC, LCU and the logic analyzer come next. Die is now **8x4**, constrained at 15 ns (see [docs/timing.md](docs/timing.md)). The architecture below is v2; v3 changes are in the project docs.
 
 This README holds the architecture (v2) and the plan. Numbers marked *estimate* are not measured. They need a real synthesis run to confirm.
 

@@ -1,0 +1,68 @@
+// tt_um_thomvs_pe: Tiny Tapeout top for the protocol emulator (v3).
+// Pin map (README section 12): ui[5] HOST_SCK, ui[6] HOST_CS_n, ui[7] HOST_MOSI,
+// uo[7] HOST_MISO, uo[6] ATTN. Ports, pin layer and LA arrive in R3/R4/R7; until then
+// the protocol pins are driven low and every bidirectional pin is an input.
+`default_nettype none
+
+module tt_um_thomvs_pe #(
+    parameter MEM_KIND = 1          // 1 = IHP SRAM macros (hardening); tests override to 0
+) (
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
+);
+    wire rst;
+    rst_sync u_rst (.clk(clk), .rst_n(rst_n), .rst(rst));
+
+    wire        h_req, h_ack, h_err;
+    wire [3:0]  h_cmd;
+    wire [1:0]  h_thread;
+    wire [9:0]  h_addr;
+    wire [15:0] h_wdata, h_rdata;
+    wire        miso;
+
+    host_spi u_host (
+        .clk(clk), .rst(rst), .sck_in(ui_in[5]), .cs_n_in(ui_in[6]), .mosi_in(ui_in[7]), .miso(miso),
+        .h_req(h_req), .h_cmd(h_cmd), .h_thread(h_thread), .h_addr(h_addr), .h_wdata(h_wdata),
+        .h_ack(h_ack), .h_err(h_err), .h_rdata(h_rdata));
+
+    wire        im_men, im_wen, dm_men, dm_wen;
+    wire [8:0]  im_addr, dm_addr;
+    wire [31:0] im_din, im_bm, im_dout, dm_din, dm_bm, dm_dout;
+    wire [3:0]  running;
+    wire        attn;
+
+    pe_core u_core (
+        .clk(clk), .rst(rst),
+        .imem_men(im_men), .imem_wen(im_wen), .imem_addr(im_addr), .imem_din(im_din), .imem_bm(im_bm), .imem_dout(im_dout),
+        .dmem_men(dm_men), .dmem_wen(dm_wen), .dmem_addr(dm_addr), .dmem_din(dm_din), .dmem_bm(dm_bm), .dmem_dout(dm_dout),
+        .h_req(h_req), .h_cmd(h_cmd), .h_thread(h_thread), .h_addr(h_addr), .h_wdata(h_wdata),
+        .h_ack(h_ack), .h_err(h_err), .h_rdata(h_rdata),
+        .running_o(running), .attn(attn)
+`ifdef PEFI
+        , .t_valid(), .t_thread(), .t_pc(), .t_insn(), .t_blocked(), .t_slot(), .t_borrowed(), .t_cycle()
+`endif
+    );
+
+    sram_wrap #(.MEM_KIND(MEM_KIND)) u_imem (.clk(clk), .men(im_men), .wen(im_wen), .addr(im_addr),
+        .din(im_din), .bm(im_bm), .dout(im_dout));
+    sram_wrap #(.MEM_KIND(MEM_KIND)) u_dmem (.clk(clk), .men(dm_men), .wen(dm_wen), .addr(dm_addr),
+        .din(dm_din), .bm(dm_bm), .dout(dm_dout));
+
+    // every pad output comes straight from a flop (design rule 4)
+    reg       miso_q, attn_q;
+    always @(posedge clk) begin
+        if (rst) begin miso_q <= 1'b0; attn_q <= 1'b0; end
+        else begin miso_q <= miso; attn_q <= attn; end
+    end
+    assign uo_out  = {miso_q, attn_q, 6'd0};
+    assign uio_out = 8'd0;
+    assign uio_oe  = 8'd0;
+
+    wire _unused = &{ena, ui_in[4:0], uio_in, running, 1'b0};
+endmodule

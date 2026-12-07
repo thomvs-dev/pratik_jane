@@ -1,0 +1,66 @@
+name: gds
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  gds:
+    runs-on: ubuntu-24.04
+    env:
+      COLUMNS: "300"   # wide enough that LibreLane's timing tables are not truncated in the log
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Build GDS
+        uses: TinyTapeout/tt-gds-action@ttihp27a
+        with:
+          pdk: ihp-sg13cmos5l # or ihp-sg13g2
+
+      - name: Timing summary
+        if: always()
+        run: |
+          for f in runs/wokwi/*-openroad-stapostpnr/summary.rpt; do [ -f "$f" ] && { echo "== $f"; cat "$f"; }; done
+          for f in runs/wokwi/*-openroad-stapostpnr/*slow*/max.rpt; do [ -f "$f" ] && { echo "== $f"; head -n 120 "$f"; }; done
+          true
+
+  precheck:
+    needs: gds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Run Tiny Tapeout Precheck
+        uses: TinyTapeout/tt-gds-action/precheck@ttihp27a
+
+  gl_test:
+    needs: gds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: GL test
+        uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
+
+      - name: Netlist for offline debugging (gzip + base64 in the log)
+        if: failure()
+        run: |
+          f=$(ls test/gate_level_netlist.v 2>/dev/null || true)
+          [ -n "$f" ] && { echo "NETLIST_B64_BEGIN"; gzip -9c "$f" | base64 -w 0; echo; echo "NETLIST_B64_END"; } || true
+
+  viewer:
+    needs: gds
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write # to deploy to Pages
+      id-token: write # to verify the deployment originates from an appropriate source
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: TinyTapeout/tt-gds-action/viewer@ttihp27a
+        id: deployment

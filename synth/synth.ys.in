@@ -1,0 +1,16 @@
+# Pre-layout synthesis for the area/timing report (check S9). Not the sign-off flow:
+# LibreLane in tt-gds-action does that. @LIB@, @SRAMLIB@ and @PERIOD_PS@ are filled in by sta.sh.
+read_liberty -lib @LIB@
+read_liberty -lib @SRAMLIB@
+read_verilog -I../src -DSYNTHESIS ../src/tt_um_thomvs_pe.v ../src/pe_core.v ../src/pe_sched.v ../src/host_spi.v ../src/sram_wrap.v ../src/rst_sync.v
+chparam -set MEM_KIND 1 tt_um_thomvs_pe
+hierarchy -check -top tt_um_thomvs_pe
+synth -top tt_um_thomvs_pe -flatten
+dfflibmap -liberty @LIB@
+abc -liberty @LIB@ -D @PERIOD_PS@
+opt_clean -purge
+hilomap -hicell sg13cmos5l_tiehi L_HI -locell sg13cmos5l_tielo L_LO
+splitnets
+opt_clean -purge
+tee -o out/area.txt stat -liberty @LIB@
+write_verilog -noattr out/netlist.v
