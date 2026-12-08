@@ -58,7 +58,12 @@ module pe_port (
     output wire        busy_o,
     output wire        pend_v_o,
     output wire        pend_start_o,
-    output wire        start_at_t,  // PSTART source is "at T"
+    output wire        start_at_t,  // PSTART source is "at T" or "on match event" (timed START waits)
+
+    // match unit (docs/match.md): the RX word at its word end, and the PSTART event
+    output wire        rxw_v,
+    output wire [15:0] rxw_d,
+    input  wire        mt_ev,
 
     // to the pin mux, already in output-pin space: bit j is this port's value for pin Oj
     // (window bit (j - base) mod 16), 0 outside the window
@@ -236,22 +241,23 @@ module pe_port (
     wire more_rx = apush && (frame == 5'd0 || wdone_nx < frame);
 
     // ---------------- pending slot ----------------
-    reg        pv, plate;
+    reg        pv, plate, pev;            // pev: the pending START waits for a match event
     reg [1:0]  pkind;                           // 0 SETP, 1 OUTP, 2 SETOE, 3 START
     reg [1:0]  pact;                            // START: 0 TX, 1 RX, 2 TXRX
     reg [15:0] pval, pT;
     assign pend_v_o     = pv;
     assign pend_start_o = pv && pkind == 2'd3;
-    assign start_at_t   = (pstart[1:0] == 2'd1);
+    assign start_at_t   = (pstart[1:0] == 2'd1) || (pstart[1:0] == 2'd2);
 
     wire stop_cmd = pctl_v && pctl_act == PCTL_STOP;
-    wire fire = pv && (plate || time16 == pT) && !stop_cmd;      // STOP empties the slot first
+    wire fire = pv && (pev ? mt_ev : (plate || time16 == pT)) && !stop_cmd;   // STOP empties the slot first
 
     // command decode
     wire [4:0] imm_n = (pctl_imm[4:0] == 5'd0 || pctl_imm[4:0] > 5'd16) ? 5'd16 : pctl_imm[4:0];
     wire is_start = pctl_v && (pctl_act == PCTL_START_TX || pctl_act == PCTL_START_RX ||
                                pctl_act == PCTL_START_TXRX);
     wire timed_start = is_start && pctl_imm[5] && start_at_t;
+    wire ev_start    = timed_start && pstart[1:0] == 2'd2;
     wire timed_pins  = pins_v && pins_t;
     wire timed_acc   = timed_start || timed_pins;
     wire [15:0] dpt  = pt - time16;
@@ -272,6 +278,8 @@ module pe_port (
     assign sn_tx_v = (ld_start || ld_next || sh_ev) && !stop;
     assign sn_tx_b = lsb ? sh_w[0] : sh_w[15];
     assign sn_rx_v = samp_ev && rx_act && !stop;
+    assign rxw_v   = word_end && rx_act && !edgets;
+    assign rxw_d   = rx_word;
     assign sn_rx_b = samp[0];
 
     // pre-stall view for the LCU (SHIFT mode, one pin per shift)
@@ -321,7 +329,7 @@ module pe_port (
             h1 <= 8'd0; h2 <= 8'd0;
             tx_act <= 1'b0; rx_act <= 1'b0; rx_wait <= 1'b0;
             acc <= 20'd0; tsr <= 16'd0; rsr <= 16'd0; nbits <= 5'd16; tbits <= 5'd0; wdone <= 5'd0;
-            pv <= 1'b0; plate <= 1'b0; pkind <= 2'd0; pact <= 2'd0; pval <= 16'd0; pT <= 16'd0;
+            pv <= 1'b0; plate <= 1'b0; pev <= 1'b0; pkind <= 2'd0; pact <= 2'd0; pval <= 16'd0; pT <= 16'd0;
         end else begin : seq
             reg       tx_pop, rx_push;
             reg [1:0] txn_n, rxn_n;
@@ -444,9 +452,10 @@ module pe_port (
             end
             if (timed_acc) begin
                 pv    <= 1'b1;
-                plate <= late;
+                pev   <= ev_start;
+                plate <= late && !ev_start;
                 pT    <= pt;
-                if (late) f_late <= 1'b1;
+                if (late && !ev_start) f_late <= 1'b1;
                 if (timed_start) begin
                     pkind <= 2'd3; pact <= pctl_act[1:0]; pval <= {11'd0, imm_n};
                 end else begin
@@ -520,7 +529,7 @@ module pe_port (
                 if (csr_wd[14]) f_cfgerr <= 1'b0;
             end
             // re-apply this cycle's sets so that a set wins over a clear
-            if (timed_acc && late) f_late <= 1'b1;
+            if (timed_acc && late && !ev_start) f_late <= 1'b1;
             if (word_end && rx_act && rxn[1]) f_over <= 1'b1;
             if (word_end && tx_act && more_tx && txn == 2'd0 && frame != 5'd0) f_under <= 1'b1;
             if (st_now && !stop && st_act != 2'd1 && !edgets && txn == 2'd0) f_under <= 1'b1;

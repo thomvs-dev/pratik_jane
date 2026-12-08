@@ -44,8 +44,8 @@ The rate is 4 bits per cycle (v2), so a feed of `n` bits takes `ceil(n / 4)` cyc
 
 ## Ownership (SC-2)
 
-- Global CSR `HOWN` (0x74): [1:0] owner of A, [3:2] owner of B, [5:4] owner of the LCU (R6,
-  next step). Reset 0 (thread 0 owns everything). Any thread (CSRW) or the host can write it,
+- Global CSR `HOWN` (0x74): [1:0] owner of A, [3:2] owner of B, [5:4] owner of the LCU (R6),
+  [7:6] owner of the match unit (P2, [match.md](match.md)). Reset 0 (thread 0 owns everything). Any thread (CSRW) or the host can write it,
   the same trust model as PINOWN.
 - A thread operation on a unit it does not own (CRC instruction, CRCCLR, CSR read or write of
   the unit's CSRs) does nothing, never blocks, reads 0, and sets the thread's sticky `OWNERR`

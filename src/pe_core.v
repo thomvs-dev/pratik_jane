@@ -18,6 +18,7 @@
 module pe_core #(
     parameter HAS_SCHED  = 1,
     parameter HAS_BORROW = 1,
+    parameter HAS_MATCH  = 1,           // 0: MATCH misses (rd = 0, Z = 1), match CSRs read 0 (SC-17)
     parameter HOST_TIMEOUT = 256        // SC-9
 ) (
     input  wire        clk,
@@ -107,7 +108,7 @@ module pe_core #(
     reg  [7:0]  oden;                          // open drain on O0-O7 (R4)
     reg  [15:0] filt;                          // majority-3 input filter on I0-I15 (R4)
     reg  [15:0] pf1, pf2;                      // pins_in of the last two cycles
-    reg  [5:0]  hown;                          // helper owners: CRC A, CRC B, LCU (R6, SC-2)
+    reg  [7:0]  hown;                          // helper owners: CRC A, CRC B, LCU, match unit (SC-2)
     reg  [3:0]  ownerr;                        // TSTAT[1]: helper access by a non-owner
     reg         romsel;                        // R5: PC 0-31 fetch from the boot ROM (docs/bootrom.md)
     reg  [2:0]  attn_en;                       // R5: ATTN pin sources
@@ -238,6 +239,13 @@ module pe_core #(
     // Ports (one per thread, docs/ports.md): status for the RD stage
     // ------------------------------------------------------------------
     wire [3:0]  p_txfull, p_rxempty, p_busy, p_pend, p_pstart, p_start_t;
+    // match unit (docs/match.md)
+    wire [3:0]  mt_rxv, mt_pst;
+    wire [63:0] mt_rxd;
+    wire        mt_hit, mt_la;
+    wire [1:0]  mt_idx;
+    wire [7:0]  mt_flag, mt_tag;
+    wire [15:0] mt_rd;
     wire [15:0] p_pull [0:3];
     wire [15:0] p_inwin [0:3];
     wire [15:0] p_pts [0:3];
@@ -437,7 +445,7 @@ module pe_core #(
                     if (!mfull_at_rd_ex) begin wc = ex_insn[7]; nc = 1'b1; end
                     else begin we = 1'b1; res = ex_mb; recv_go = 1'b1; wc = ex_insn[7]; nc = 1'b0; end
                 end
-                SYS_MATCH: begin we = 1'b1; res = 16'd0; wz = 1'b1; nz = 1'b1; end  // SC-17, HAS_MATCH=0
+                SYS_MATCH: begin we = 1'b1; res = {mt_hit, 13'd0, mt_idx}; wz = 1'b1; nz = !mt_hit; end  // docs/match.md
                 SYS_GETTS: begin we = 1'b1; res = p_pts[ex_thread]; end
                 SYS_PUSH:  if (ex_insn[7]) begin wc = 1'b1; nc = !ex_pok; end
                 SYS_PULL:  begin
@@ -512,6 +520,8 @@ module pe_core #(
     wire [15:0] crc_rdv [0:1];
     wire        lcu_acc_ex = ex_valid && op_ex == OP_CSR && ex_insn[7:2] == 6'b010100;   // 0x50-0x53
     wire        lcu_own_ex = hown[5:4] == ex_thread;
+    wire        mt_acc_ex  = csr_ex && ex_insn[7:5] == 3'b100;                              // 0x80-0x9F
+    wire        mt_own_ex  = hown[7:6] == ex_thread;
     wire [7:0] csr_a  = csr_ex ? ex_insn[7:0] : h_addr[7:0];
     wire [1:0] csr_t  = csr_ex ? ex_thread : h_thread;
     wire [1:0] ts_thread = csr_t;
@@ -579,13 +589,14 @@ module pe_core #(
             CSR_PINOWN_HI:  csr_rd = {4'd0, pinown[27:16]};
             CSR_ODEN:       csr_rd = {8'd0, oden};
             CSR_FILT:       csr_rd = filt;
-            CSR_HOWN:       csr_rd = {10'd0, hown};
+            CSR_HOWN:       csr_rd = {8'd0, hown};
             CSR_ROMSEL:     csr_rd = {15'd0, romsel};
             CSR_ATTN_EN:    csr_rd = {13'd0, attn_en};
             default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] :
                                      (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] :
                                      (csr_a[7:2] == 6'b010100 && !(csr_ex && hown[5:4] != ex_thread)) ? l_rd :
-                                     (csr_a[7:3] == 5'b01100) ? la_rd : 16'd0;
+                                     (csr_a[7:3] == 5'b01100) ? la_rd :
+                                     (csr_a[7:5] == 3'b100 && !(csr_ex && !mt_own_ex)) ? mt_rd : 16'd0;
         endcase
     end
 
@@ -602,7 +613,9 @@ module pe_core #(
     wire [8:0]  la_addr;
     wire [31:0] la_din;
     wire [15:0] la_rd;
-    wire        h_dmem_go = h_dmem && !(ex_ld || ex_st) && !la_we;
+    wire        mt_re;                                    // match lookup (docs/match.md): owner > LA > lookup > host
+    wire [8:0]  mt_addr;
+    wire        h_dmem_go = h_dmem && !(ex_ld || ex_st) && !la_we && !mt_re;
     wire        any_run  = |running;
     // host mailbox access waits for a cycle with no SEND/RECV in RD and no RECV in EX
     wire        mb_busy  = (rd_valid && op_rd == OP_SYS && (sub_rd == SYS_SEND || sub_rd == SYS_RECV)) ||
@@ -618,9 +631,9 @@ module pe_core #(
     assign imem_bm   = h_addr[0] ? 32'hFFFF_0000 : 32'h0000_FFFF;
 
     wire        core_dm  = ex_ld || ex_st;
-    assign dmem_men  = core_dm || la_we || h_dmem_go;
-    assign dmem_wen  = core_dm ? ex_st : la_we ? 1'b1 : (h_cmd == D_DMEM_WR);
-    assign dmem_addr = core_dm ? ea[9:1] : la_we ? la_addr : h_addr[9:1];
+    assign dmem_men  = core_dm || la_we || mt_re || h_dmem_go;
+    assign dmem_wen  = core_dm ? ex_st : la_we ? 1'b1 : mt_re ? 1'b0 : (h_cmd == D_DMEM_WR);
+    assign dmem_addr = core_dm ? ea[9:1] : la_we ? la_addr : mt_re ? mt_addr : h_addr[9:1];
     assign dmem_din  = core_dm ? {ex_b, ex_b} : la_we ? la_din : {h_wdata, h_wdata};
     assign dmem_bm   = (!core_dm && la_we) ? 32'hFFFF_FFFF :
                        (core_dm ? ea[0] : h_addr[0]) ? 32'hFFFF_0000 : 32'h0000_FFFF;
@@ -638,7 +651,7 @@ module pe_core #(
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
             mfull_at_rd_ex <= 1'b0; ex_pok <= 1'b0; pinown <= 28'd0;
-            oden <= 8'd0; filt <= 16'd0; pf1 <= 16'd0; pf2 <= 16'd0; hown <= 6'd0; ownerr <= 4'd0;
+            oden <= 8'd0; filt <= 16'd0; pf1 <= 16'd0; pf2 <= 16'd0; hown <= 8'd0; ownerr <= 4'd0;
             wb_thread <= 2'd0; wb_rd <= 3'd0; wb_res <= 16'd0; wb_half <= 1'b0;
             running <= 4'd0; step_pend <= 4'd0; blocked <= 4'd0; illegal <= 4'd0; run_refused <= 4'd0;
             fz <= 4'd0; fc <= 4'd0; mfull <= 4'd0; fvalid <= 4'd0;
@@ -714,7 +727,7 @@ module pe_core #(
                 illegal[ex_thread] <= 1'b0;
             if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[1])
                 ownerr[ex_thread] <= 1'b0;
-            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_HOWN) hown <= ex_a[5:0];
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_HOWN) hown <= ex_a[7:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ATTN_EN) attn_en <= ex_a[2:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
@@ -764,7 +777,7 @@ module pe_core #(
                         if (h_addr[7:0] == CSR_PINOWN_HI) pinown[27:16] <= h_wdata[11:0];
                         if (h_addr[7:0] == CSR_ODEN) oden <= h_wdata[7:0];
                         if (h_addr[7:0] == CSR_FILT) filt <= h_wdata;
-                        if (h_addr[7:0] == CSR_HOWN) hown <= h_wdata[5:0];
+                        if (h_addr[7:0] == CSR_HOWN) hown <= h_wdata[7:0];
                         if (h_addr[7:0] == CSR_ATTN_EN) attn_en <= h_wdata[2:0];
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
                             if (any_run) begin
@@ -862,6 +875,7 @@ module pe_core #(
             // helper access by a non-owner (after the host block: a set wins over a host clear)
             if (crc_acc_ex && !crc_own_ex) ownerr[ex_thread] <= 1'b1;
             if (lcu_acc_ex && !lcu_own_ex) ownerr[ex_thread] <= 1'b1;
+            if (mt_acc_ex && !mt_own_ex) ownerr[ex_thread] <= 1'b1;
         end
     end
 
@@ -872,7 +886,7 @@ module pe_core #(
     always @(posedge clk or posedge rst) begin
         if (rst) evf <= 8'd0;
         else for (ie = 0; ie < 8; ie = ie + 1) begin
-            if (sev && ex_insn[2:0] == ie[2:0]) evf[ie] <= 1'b1;
+            if ((sev && ex_insn[2:0] == ie[2:0]) || mt_flag[ie]) evf[ie] <= 1'b1;
             else if ((cev && ex_insn[2:0] == ie[2:0]) || (wev_clr && f_rd == ie[2:0])) evf[ie] <= 1'b0;
         end
     end
@@ -902,6 +916,7 @@ module pe_core #(
             .pull_d(p_pull[gp]), .inwin(p_inwin[gp]), .pts_o(p_pts[gp]), .csr_rd(p_csr[gp]),
             .tx_full(p_txfull[gp]), .rx_empty(p_rxempty[gp]), .busy_o(p_busy[gp]),
             .pend_v_o(p_pend[gp]), .pend_start_o(p_pstart[gp]), .start_at_t(p_start_t[gp]),
+            .rxw_v(mt_rxv[gp]), .rxw_d(mt_rxd[16*gp +: 16]), .mt_ev(mt_pst[gp]),
             .pin_val(p_oval[gp]), .pin_oe(p_ooe[gp]),
             .run_i(running[gp]), .w_arm(wt_arm && rd_thread == gp), .w_pin(rd_insn[3:0]),
             .w_fall(rd_insn[10]), .w_ts(rd_insn[8]), .w_clr(wt_clr && rd_thread == gp),
@@ -959,15 +974,34 @@ module pe_core #(
     // Logic analyzer (docs/la.md): any thread or the host, no owner (it never delays a thread)
     // ------------------------------------------------------------------
     wire la_t_w = csr_ex && ex_insn[11] && ex_insn[7:3] == 5'b01100;
+    wire ex_trig = ex_sys && sub_ex == SYS_TRIG;               // the instruction wins the marker
     wire la_h_w = h_csr_wr && h_addr[7:3] == 5'b01100;
     pe_la u_la (
         .clk(clk), .rst(rst), .time16(time_r[15:0]), .pins(pins_in),
         .we(la_t_w || la_h_w), .wa(la_t_w ? ex_insn[2:0] : h_addr[2:0]), .wd(la_t_w ? ex_a : h_wdata),
         .ra(csr_a[2:0]), .rd(la_rd),
-        .trig_v(ex_sys && sub_ex == SYS_TRIG), .trig_tag(ex_insn[7:0]), .trig_thr(ex_thread),
+        .trig_v(ex_trig || mt_la), .trig_tag(ex_trig ? ex_insn[7:0] : mt_tag), .trig_thr(ex_trig ? ex_thread : 2'd0),
         .arm_v(ex_valid && op_ex == OP_PCTL && ex_insn[11:8] == PCTL_LA_ARM),
         .stop_v(ex_valid && op_ex == OP_PCTL && ex_insn[11:8] == PCTL_LA_STOP),
         .mem_free(!core_dm), .mem_we(la_we), .mem_addr(la_addr), .mem_din(la_din), .done(la_done));
+
+    // ------------------------------------------------------------------
+    // Match unit (docs/match.md): owner HOWN[7:6] or the host; MATCH is any thread
+    // ------------------------------------------------------------------
+    wire mt_t_w = mt_acc_ex && mt_own_ex && ex_insn[11];
+    wire mt_h_w = h_csr_wr && h_addr[7:5] == 3'b100;
+    generate if (HAS_MATCH != 0) begin : g_match
+        pe_match u_match (
+            .clk(clk), .rst(rst),
+            .we(mt_t_w || mt_h_w), .wa(mt_t_w ? ex_insn[4:0] : h_addr[4:0]), .wd(mt_t_w ? ex_a : h_wdata),
+            .ra(csr_a[4:0]), .rd(mt_rd),
+            .rxw_v(mt_rxv), .rxw_d(mt_rxd), .pins(pins_in), .mkey(ex_b), .mhit(mt_hit), .midx(mt_idx),
+            .a_flag(mt_flag), .a_la(mt_la), .a_tag(mt_tag), .a_pst(mt_pst),
+            .mem_free(!core_dm && !la_we), .lk_re(mt_re), .lk_addr(mt_addr), .mem_dout(dmem_dout));
+    end else begin : g_nomatch
+        assign mt_rd = 16'd0; assign mt_hit = 1'b0; assign mt_idx = 2'd0; assign mt_flag = 8'd0;
+        assign mt_la = 1'b0; assign mt_tag = 8'd0; assign mt_pst = 4'd0; assign mt_re = 1'b0; assign mt_addr = 9'd0;
+    end endgenerate
 
     // pin mux: pin j shows its owner's value (the ports hand over pin-space vectors)
     integer pj;

@@ -38,7 +38,7 @@ sys_sub:            # SYS bits [11:8]
   RECV:  0xC
   PUSH:  0xD        # port (R3)
   PULL:  0xE        # port (R3)
-  MATCH: 0xF        # match unit (v3 section 13); HAS_MATCH=0 -> rd=0, Z=1 (SC-17)
+  MATCH: 0xF        # match unit (docs/match.md): MATCH rd, rs; HAS_MATCH=0 -> rd=0, Z=1 (SC-17)
 
 alu_fn:             # ALU bits [2:0]
   ADD: 0
@@ -157,7 +157,7 @@ csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
   PINOWN_HI:  {addr: 0x71, access: RW,  reset: 0}
   ODEN:       {addr: 0x72, access: RW,  reset: 0}   # R4: open drain on uio O0-O7
   FILT:       {addr: 0x73, access: RW,  reset: 0}   # R4: majority-3 filter on I0-I15
-  HOWN:       {addr: 0x74, access: RW,  reset: 0}   # R6: helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU
+  HOWN:       {addr: 0x74, access: RW,  reset: 0}   # R6: helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU, [7:6] match unit
   ROMSEL:     {addr: 0x75, access: HOST, reset: 1}  # R5: [0] fetch PC 0-31 from the boot ROM (docs/bootrom.md)
   ATTN_EN:    {addr: 0x76, access: RW,  reset: 0}   # R5: ATTN pin sources [0] EVF7 [1] LA done [2] ILLEGAL/OWNERR (docs/bootrom.md)
   # CRC units (R6, docs/crc.md): A at 0x40-0x47 (16-bit), B at 0x48-0x4F (32-bit)
@@ -176,7 +176,7 @@ csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
   LCU_SBITS:    {addr: 0x51, access: RW, reset: 0}
   LCU_TPIDL:    {addr: 0x52, access: RW, reset: 0}
   LCU_STAT:     {addr: 0x53, access: RO, reset: 0}
-  # logic analyzer (R7, docs/la.md); 0x68-0x6F reserved, 0x78-0x7F MT_* match unit (reserved)
+  # logic analyzer (R7, docs/la.md); 0x68-0x6F reserved
   LA_CFG:       {addr: 0x60, access: RW, reset: 0}   # [0] SAMPLE, [4:1] SZ (2^SZ words), [15:8] PRE
   LA_MASK:      {addr: 0x61, access: RW, reset: 0}   # edge-mode channel mask
   LA_BASE:      {addr: 0x62, access: RW, reset: 0}   # [8:0] region base word
@@ -185,6 +185,26 @@ csr:                # 8-bit CSR address seen by a thread (CSRR/CSRW)
   LA_PTR:       {addr: 0x65, access: RO, reset: 0}
   LA_TIDX:      {addr: 0x66, access: RO, reset: 0}
   LA_TTIME:     {addr: 0x67, access: RO, reset: 0}
+  # match unit (P2, docs/match.md): owner HOWN[7:6]; 0x94-0x9F reserved
+  MT_VAL0:      {addr: 0x80, access: RW, reset: 0}
+  MT_VAL1:      {addr: 0x81, access: RW, reset: 0}
+  MT_VAL2:      {addr: 0x82, access: RW, reset: 0}
+  MT_VAL3:      {addr: 0x83, access: RW, reset: 0}
+  MT_MASK0:     {addr: 0x84, access: RW, reset: 0}
+  MT_MASK1:     {addr: 0x85, access: RW, reset: 0}
+  MT_MASK2:     {addr: 0x86, access: RW, reset: 0}
+  MT_MASK3:     {addr: 0x87, access: RW, reset: 0}
+  MT_CFG0:      {addr: 0x88, access: RW, reset: 0}   # [2:0] SRC [5:3] ACT [8:6] ARG
+  MT_CFG1:      {addr: 0x89, access: RW, reset: 0}
+  MT_CFG2:      {addr: 0x8A, access: RW, reset: 0}
+  MT_CFG3:      {addr: 0x8B, access: RW, reset: 0}
+  MT_HIT:       {addr: 0x8C, access: W1C, reset: 0}  # [3:0] CAM, [4] lookup hit, [5] lookup MISSED
+  MT_SEQ:       {addr: 0x8D, access: RW, reset: 0}   # [0] EN, [2:1] stages-1; read [4:3] stage
+  MT_SEQTO:     {addr: 0x8E, access: RW, reset: 0}
+  MT_LKBASE:    {addr: 0x90, access: RW, reset: 0}   # [9:0] DMEM halfword base
+  MT_LKCFG:     {addr: 0x91, access: RW, reset: 0}   # [1:0] port [3] EN [4] 2-bit [8:5] shift [12:9] width-1
+  MT_LKACT:     {addr: 0x92, access: RW, reset: 0}   # 3 x {arg[2:0], code[1:0]}
+  MT_LKSTAT:    {addr: 0x93, access: RO, reset: 0}   # [10:0] key [12:11] result [13] pending [14] valid
 
 sched_err:
   OK:       0
