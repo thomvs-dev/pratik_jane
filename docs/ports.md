@@ -200,6 +200,8 @@ CFGERR (SC-8). CSR writes act in EX like any CSRW.
   edge (pin value differs from the previous cycle in the right direction) is latched with its
   cycle `e`. The WAIT passes in the first turn after the latch. **(new)** An edge between turns is
   never missed, an edge before the first evaluation does not count.
+- A HALT does not disarm the watcher; an edge latched while halted passes the WAIT in the first
+  turn after RUN (Thomas, 2026-12-08).
 - TS: on pass, PTS = TIME[15:0] of the latched edge cycle `e` (edge) or of the RD cycle (level,
   PAT).
 - TO: while blocked, the thread also passes in the first turn whose RD cycle has

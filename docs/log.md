@@ -165,3 +165,5 @@ PDK version changes.
 - ATTN_EN gains [3] BPHIT and [4] any port's LATE.
 - Tests: test_breakpoints (halt before the instruction, RUN/STEP over it, disable, the other
   thread's issue cycles unchanged, lockstep) and test_attn_debug at top level over SPI.
+- 2026-12-08 (Thomas's decision, verification finding 2): HALT no longer disarms a port's WAIT
+  edge watcher; an edge latched while halted passes the WAIT after RUN (docs/ports.md "WAIT").

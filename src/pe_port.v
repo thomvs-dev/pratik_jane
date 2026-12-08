@@ -32,7 +32,7 @@ module pe_port (
     input  wire [3:0]  csr_ra,
 
     // WAIT (from the core's RD stage, docs/ports.md "WAIT")
-    input  wire        run_i,       // this port's thread is running
+    input  wire        run_i,       // this port's thread is running (unused: HALT keeps the WAIT watcher armed)
     input  wire        w_arm,       // arm the edge watcher
     input  wire [3:0]  w_pin,
     input  wire        w_fall,      // 0 rise, 1 fall
@@ -550,7 +550,7 @@ module pe_port (
                 warmed <= 1'b1; wseen <= 1'b0; wpin <= w_pin; wfall <= w_fall; wtsr <= w_ts;
                 wprev  <= pins_in[w_pin];
             end
-            if (w_clr || !run_i) begin warmed <= 1'b0; wseen <= 1'b0; end
+            if (w_clr) begin warmed <= 1'b0; wseen <= 1'b0; end
             if (w_tsnow) pts <= time16;
             if (w_to) f_tout <= 1'b1;
 
