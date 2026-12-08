@@ -42,8 +42,10 @@ front of a synchroniser, the reset used as data, an output flop resetting to 1);
    WAIT watcher in the last cycles before a HALT writes PTS (with `.ts`), and the HALT then
    disarms the watcher, so the edge is dropped and PTS holds a timestamp of a WAIT that never
    passed. docs/ports.md does not say what HALT does to an armed WAIT; the model does the same as
-   the RTL, so lockstep cannot see it. `test_halt_edge_race` is marked expected-fail until the
-   behaviour is decided.
+   the RTL, so lockstep cannot see it. Thomas decided (Dec 8) that the watcher stays armed
+   through a HALT ("keep"). Both tests now check that and are expected-fail until `pe_port.v`
+   and `model/pe_port.py` stop disarming on `!run_i` (a two-line change, tested: all 42 core
+   tests pass with it); then set `RTL_DISARMS = False`.
 3. **Host pins have two synchronisers each.** `ui_in[5:7]` (SCK, CS_n, MOSI) go through the host
    interface's own synchroniser and the pin-space one (I13-I15). The two can see an edge one cycle
    apart. That is fine as long as nothing compares or combines them; the checker reports it as

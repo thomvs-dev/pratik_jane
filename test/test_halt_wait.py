@@ -25,10 +25,13 @@ from test_core import D_REG_WR
 
 PSTAT_TIMEOUT = 1 << 13
 
-# What HALT does to an armed WAIT edge watcher. docs/ports.md is silent; the RTL and model
-# disarm the watcher while the thread is not running ("disarm"). The alternative ("keep") lets
-# the port keep watching while the thread is halted, like the rest of the port.
-HALT_POLICY = "disarm"
+# What HALT does to an armed WAIT edge watcher. Thomas chose "keep" on 2026-12-08: the port
+# keeps its edge watcher armed while the thread is halted, like the rest of the port, so an
+# edge after the WAIT armed is never missed and passes the WAIT in the first turn after RUN.
+# The RTL and model still disarm on HALT ("disarm"), so both tests are expected to fail until
+# pe_port.v and model/pe_port.py implement "keep"; then drop RTL_DISARMS.
+HALT_POLICY = "keep"
+RTL_DISARMS = True
 
 
 class Stim:
@@ -103,11 +106,13 @@ async def pts(b, t):
     return v
 
 
-@cocotb.test()
+@cocotb.test(expect_fail=HALT_POLICY == "keep" and RTL_DISARMS)
 async def test_halt_while_waiting(dut):
     """Four threads blocked in WAIT (rise+TS, high, rise with TO, fall) are halted; while
-    halted, every condition becomes true and the timeout expires. After RUN: the level and
-    TO waits pass in their first turn, the edge waits need a new edge, PTS never moved."""
+    halted, every condition becomes true and the timeout expires. After RUN the level and TO
+    waits pass in their first turn. "keep": the edge waits also pass in their first turn,
+    T0 with PTS = the edge seen while halted. "disarm": they need a new edge after RUN."""
+    keep = HALT_POLICY == "keep"
     I8, I9, I10, I11 = 1 << 8, 1 << 9, 1 << 10, 1 << 11
     stim = Stim(init=I11)                       # I11 starts high for the fall wait
     t0 = "ldi r0, 32\nwait.ts rise, 8\ngett r5\ngetts r6\nst r5, [r0+0]\nst r6, [r0+1]\nhalt\n"
@@ -131,7 +136,7 @@ async def test_halt_while_waiting(dut):
     await b.wait(T_HALTED := 500)               # T2's PT (r7 = run + 400) expires while halted
     n_before = len(b.trace)
     assert all(r[0] < h + 2 for r in b.trace), "a halted thread retired an instruction"
-    for t in range(4):
+    for t in range(1, 4) if keep else range(4):     # "keep": T0's watcher may latch the edge
         assert await pts(b, t) == pts0[t], f"T{t}: PTS changed while the thread was halted"
 
     await b.run(0xF)
@@ -139,31 +144,41 @@ async def test_halt_while_waiting(dut):
     await b.wait(60)
     assert retired(b, 1, wait_pc[1]), "T1: level WAIT (high) holds after RUN and must pass"
     assert retired(b, 2, wait_pc[2]), "T2: the timeout expired while halted; WAIT.TO must pass"
-    assert not retired(b, 0, wait_pc[0]), "T0: the rise happened while halted and must not count"
-    assert not retired(b, 3, wait_pc[3]), "T3: the fall happened while halted and must not count"
+    if keep:
+        assert retired(b, 0, wait_pc[0]), "T0: the rise seen while halted must pass the WAIT after RUN"
+        assert retired(b, 3, wait_pc[3]), "T3: the fall seen while halted must pass the WAIT after RUN"
+    else:
+        assert not retired(b, 0, wait_pc[0]), "T0: the rise happened while halted and must not count"
+        assert not retired(b, 3, wait_pc[3]), "T3: the fall happened while halted and must not count"
     for rec in b.trace[n_before:]:
-        if rec[1] in (1, 2) and rec[2] == wait_pc[rec[1]] and not rec[4]:
+        if rec[2] == wait_pc[rec[1]] and not rec[4] and (keep or rec[1] in (1, 2)):
             assert rec[0] - r <= 12, f"T{rec[1]}: WAIT passed {rec[0] - r} cycles after RUN, not in its first turns"
 
-    e = await b.now() + 10
-    stim.at(e, I9)                              # I8 low
-    stim.at(e + 20, I8 | I9 | I11)              # new rise on I8 (and I11 back high)
-    stim.at(e + 40, I8 | I9)                    # new fall on I11
-    await b.wait(120)
-    assert retired(b, 0, wait_pc[0]), "T0: WAIT rise must pass on the first rise after RUN"
-    assert retired(b, 3, wait_pc[3]), "T3: WAIT fall must pass on the first fall after RUN"
+    m16 = lambda v: v & 0xFFFF
+    if not keep:
+        e = await b.now() + 10
+        stim.at(e, I9)                              # I8 low
+        stim.at(e + 20, I8 | I9 | I11)              # new rise on I8 (and I11 back high)
+        stim.at(e + 40, I8 | I9)                    # new fall on I11
+        await b.wait(120)
+        assert retired(b, 0, wait_pc[0]), "T0: WAIT rise must pass on the first rise after RUN"
+        assert retired(b, 3, wait_pc[3]), "T3: WAIT fall must pass on the first fall after RUN"
 
     st = await finish(dut, b, model)
     d = st["dmem"]
-    m16 = lambda v: v & 0xFFFF
-    assert d[33] == m16(e + 20), f"T0 PTS = cycle of the rise after RUN ({m16(e + 20)}), got {d[33]}"
-    assert 0 < m16(d[32] - (e + 20)) <= 12, "T0 passes within a turn of the new rise"
-    assert 0 < m16(d[56] - (e + 40)) <= 12, "T3 passes within a turn of the new fall"
+    if keep:
+        assert d[33] == m16(h + 20), f"T0 PTS = cycle of the rise seen while halted ({m16(h + 20)}), got {d[33]}"
+        assert 0 < m16(d[32] - r) <= 12, "T0 passes in its first turns after RUN"
+        assert 0 < m16(d[56] - r) <= 12, "T3 passes in its first turns after RUN"
+    else:
+        assert d[33] == m16(e + 20), f"T0 PTS = cycle of the rise after RUN ({m16(e + 20)}), got {d[33]}"
+        assert 0 < m16(d[32] - (e + 20)) <= 12, "T0 passes within a turn of the new rise"
+        assert 0 < m16(d[56] - (e + 40)) <= 12, "T3 passes within a turn of the new fall"
     assert d[48] == 1, "T2: C = 1 (timed out)"
     assert d[50] & PSTAT_TIMEOUT, "T2: TIMEOUT set"
 
 
-@cocotb.test(expect_fail=HALT_POLICY == "disarm")
+@cocotb.test(expect_fail=HALT_POLICY == "disarm" or RTL_DISARMS)
 async def test_halt_edge_race(dut):
     """A rising edge on I8 lands around the HALT of a thread blocked in WAIT.TS rise, at
     offsets from about 10 cycles before the HALT acknowledge to 4 after.
@@ -173,8 +188,8 @@ async def test_halt_edge_race(dut):
     "keep" policy: the edge is never missed: the WAIT passes (before the HALT or in the first
     turn after RUN) with PTS = the edge cycle, without a new edge.
 
-    Expected to fail with the current RTL and model (docs/ports.md does not cover HALT): an
-    edge latched in the last cycles before the HALT writes PTS and is then dropped."""
+    Expected to fail until the RTL and model implement "keep": today an edge latched in the
+    last cycles before the HALT writes PTS and is then dropped."""
     I8 = 1 << 8
     stim = Stim(init=0)
     # Loop: wait for a rise with TS, store PTS and a counter, wait for the fall, repeat.
