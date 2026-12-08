@@ -50,6 +50,7 @@ pad flop:
 | 0 | event flag 7 is set (firmware raises ATTN with `SEV 7`, clears it with `CEV 7` or `WEV 7`) |
 | 1 | the logic analyzer is DONE and its FIFO is empty (docs/la.md) |
 | 2 | any thread has ILLEGAL or OWNERR set (TSTAT) |
+| 3 | any thread stopped at its breakpoint (BPHIT, [debug.md](debug.md)) |
+| 4 | any port's sticky LATE flag |
 
-**(new)** v2 also listed halt and breakpoint, mailbox and sticky LATE. Those come with the
-debug unit; until then a thread can watch them and raise EVF7.
+**(new)** v2 also listed a mailbox source; it is not built (a thread can raise EVF7).

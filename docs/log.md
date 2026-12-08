@@ -156,3 +156,12 @@ PDK version changes.
   event start a cycle late) caught by the directed oracles.
 - Area (yosys, slow lib, flat): 433k -> 471k um2 (pe_match 34.4k: 272 flops = 13.3k, CSR read
   mux ~3.4k, lookup key path ~4k). Above the v3 estimate of 21k.
+
+## 2026-12-08: debug unit (breakpoints, ATTN)
+
+- One PC breakpoint per thread (thread register 10: [15] EN, [9:0] PC), docs/debug.md. The
+  instruction at the breakpoint never enters RD; the thread halts with PC at it and BPHIT set.
+  RUN and STEP step over it once. BPHIT is status bit 8 and STATUS word 1 [15:12].
+- ATTN_EN gains [3] BPHIT and [4] any port's LATE.
+- Tests: test_breakpoints (halt before the instruction, RUN/STEP over it, disable, the other
+  thread's issue cycles unchanged, lockstep) and test_attn_debug at top level over SPI.
