@@ -14,3 +14,13 @@ test/gate_level_netlist.v
 test/results_core.xml
 synth/out
 __pycache__/
+formal/*_bmc
+formal/*_prove
+formal/*_cover
+formal/*_cex_step
+formal/sched
+formal/reset
+formal/mutation
+formal/work
+formal/.bin
+formal/*.log

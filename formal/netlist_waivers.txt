@@ -1,0 +1,2 @@
+# Flops allowed without an asynchronous reset (check S5). One cell-name substring per line,
+# each with a reason. Empty: every flop in the design is reset by rst_sync's output.

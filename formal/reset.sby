@@ -1,0 +1,27 @@
+# F31 reset, part 1: rst_sync with pulses and glitches shorter than a clock period (multiclock).
+# Part 2 (pad outputs reset to idle by the synchronised reset, every flop on that reset) is
+# structural: tools/netlist_checks.py (S4, S5, S11, F31). A chip-level SMT run of the same
+# claim did not finish with z3 (the design is too large); the structural check is exact.
+[tasks]
+rst_sync_prove
+rst_sync_cover
+
+[options]
+rst_sync_prove: mode prove
+rst_sync_prove: depth 12
+rst_sync_cover: mode cover
+rst_sync_cover: depth 16
+multiclock on
+
+[engines]
+smtbmc z3
+
+[script]
+rst_sync_cover: read -define COVER
+read -formal rst_sync.v
+read -formal -sv fv_rst_sync.sv
+prep -top fv_rst_sync
+
+[files]
+../src/rst_sync.v
+fv_rst_sync.sv

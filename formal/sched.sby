@@ -1,0 +1,31 @@
+# F2b, F2c, F29 on pe_sched over a symbolic valid table. bmc: fast set; prove: nightly; cover: vacuity.
+[tasks]
+bmc
+prove
+cover
+cex_step
+
+[options]
+bmc: mode bmc
+bmc: depth 24
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 24
+cex_step: mode bmc
+cex_step: depth 8
+cex_step: expect fail
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal pe_sched.v
+cover: read -define COVER
+cex_step: read -define FV_RESTART_WHILE_STEP
+read -formal -sv fv_sched.sv
+prep -top fv_sched
+
+[files]
+../src/pe_sched.v
+fv_sched.sv
