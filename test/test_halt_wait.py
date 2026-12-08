@@ -70,7 +70,10 @@ async def setup(dut, srcs, stim, pts_r7=None):
     for src, base in zip(srcs, bases):
         for a, w in assemble(src, base=base).items():
             imem[a] = w
-    model = Model()
+    try:                                        # with the boot ROM (R5) the bench runs from RAM
+        model = Model(romsel=False)
+    except TypeError:                           # model without ROMSEL (before R5)
+        model = Model()
     model.imem = list(imem)
     model.idx0 = 1
     model.pins_in = stim
