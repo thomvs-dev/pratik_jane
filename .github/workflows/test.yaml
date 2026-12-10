@@ -23,7 +23,7 @@ jobs:
         run: pip install -r test/requirements.txt pyyaml
 
       - name: Generated files up to date (S7)
-        run: python tools/gen.py --check
+        run: python tools/gen.py --check && python tools/gen_rom.py --check
 
       - name: Lint (Verilator)
         run: |

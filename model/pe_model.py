@@ -29,6 +29,12 @@ from pe_port import Port
 from pe_crc import Crc
 from pe_lcu import Lcu
 from pe_la import La
+from pe_asm import assemble
+from pathlib import Path
+
+# R5 boot ROM (docs/bootrom.md): fw/bootrom.s, fetched at PC 0-31 while ROMSEL = 1
+_ROM_W = assemble((Path(__file__).resolve().parent.parent / "fw" / "bootrom.s").read_text())
+BOOTROM = [_ROM_W.get(a, 0) for a in range(32)]
 
 M16 = 0xFFFF
 
@@ -95,6 +101,8 @@ class Model:
     _crc_ops: list = field(default_factory=lambda: [None, None])
     lcu: Lcu = field(default_factory=Lcu)
     _lcu_w: list = field(default_factory=list)
+    romsel: bool = True                         # R5: reset value 1 (host-only CSR ROMSEL)
+    attn_en: int = 0                            # R5: ATTN sources (the pin itself is not modelled)
     la: La = field(default_factory=La)          # R7 logic analyzer (docs/la.md)
     _la_hw: list = field(default_factory=list)  # host LA CSR writes of the current cycle
 
@@ -227,7 +235,7 @@ class Model:
         nxt_ex = None
         if self.rd_stage:
             t, slot, borrowed, ipc = self.rd_stage
-            insn = self.imem[ipc]
+            insn = BOOTROM[ipc] if self.romsel and ipc < 32 else self.imem[ipc]
             blocked, why, extra = self.execute_rd(t, insn, ipc, n)
             wait_cmd[t] = extra.pop("wcmd", None)
             if not blocked:
@@ -543,6 +551,8 @@ class Model:
             K.CSR_TID: t,
             K.CSR_TSTAT: self.ownerr[t] << 1 | self.illegal[t],
             K.CSR_HOWN: self.hown,
+            K.CSR_ROMSEL: int(self.romsel),
+            K.CSR_ATTN_EN: self.attn_en,
             K.CSR_TSHARE: self.tshare(t),
             K.CSR_TIME_LO: n & M16,
             K.CSR_TIME_HI: n >> 16 & M16,
@@ -605,6 +615,8 @@ class Model:
                 self._glob_w["filt"] = v
             elif a == K.CSR_HOWN:
                 self._glob_w["hown"] = v & 0x3F
+            elif a == K.CSR_ATTN_EN:
+                self._glob_w["attn_en"] = v & 7
         return None
 
     # ------------------------------------------------------------ CRC units (docs/crc.md)
@@ -665,6 +677,11 @@ class Model:
             self.filt = v
         elif a == K.CSR_HOWN:
             self.hown = v & 0x3F
+        elif a == K.CSR_ATTN_EN:
+            self.attn_en = v & 7
+        elif a == K.CSR_ROMSEL:
+            if not any(self.running):
+                self.romsel = bool(v & 1)
         elif a & 0xF8 == 0x60:
             # the RTL applies it at the end of the cycle it acknowledged: replay calls this
             # before that cycle runs (event time = ack cycle - 1)

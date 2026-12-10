@@ -120,3 +120,16 @@ PDK version changes.
 - Mutations: 10 seeded LA bugs (dt step, mask, prescale, POST count, TIDX, DMEM priority,
   marker thread, WRAP, TTIME, first-word dt) are all caught by the directed tests.
 - Area (yosys, slow lib, flat): 413k -> 433k um2 (pe_la 20.2k).
+
+## 2026-12-07: R5, boot ROM and ATTN
+
+- Boot ROM (docs/bootrom.md): 32 instructions from fw/bootrom.s, generated into src/pe_bootrom.vh
+  by tools/gen_rom.py (CI checks it). Fetch-mapped at PC 0-31 while ROMSEL = 1 (reset value);
+  ROM fetches use no IMEM cycle. ROMSEL is CSR 0x75, host-only, refused while a thread runs.
+  The program: T0 UART TX sends "PE\n" and echoes; T1 UART RX forwards frames by mailbox.
+  No loads or stores, so it runs with dead SRAM.
+- ATTN pin wired: ATTN_EN (0x76) selects EVF7, LA done, ILLEGAL/OWNERR.
+- Tests: test.py test_bootrom_uart (no SRAM writes, cocotbext-uart checks "PE\n" and an echo,
+  ROMSEL refused while running, ROMSEL = 0 returns PC 0 to IMEM); test_attn; core-level ROM
+  lockstep with O0 looped to I8 and the wave decoded as 8N1. The bench clears ROMSEL at start.
+- Area: unchanged within noise (433k um2): the ROM is a few hundred gates.
