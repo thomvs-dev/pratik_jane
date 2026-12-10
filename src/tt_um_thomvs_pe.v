@@ -6,7 +6,9 @@
 `default_nettype none
 
 module tt_um_thomvs_pe #(
-    parameter MEM_KIND = 1          // 1 = IHP SRAM macros (hardening); tests override to 0
+    parameter MEM_KIND = 1,         // 1 = IHP SRAM macros (hardening); tests override to 0; FPGA 3
+    parameter IMEM_INIT = "",       // FPGA only: $readmemh files (seeded random contents)
+    parameter DMEM_INIT = ""
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -59,9 +61,9 @@ module tt_um_thomvs_pe #(
 `endif
     );
 
-    sram_wrap #(.MEM_KIND(MEM_KIND)) u_imem (.clk(clk), .men(im_men), .wen(im_wen), .addr(im_addr),
+    sram_wrap #(.MEM_KIND(MEM_KIND), .INIT_FILE(IMEM_INIT)) u_imem (.clk(clk), .men(im_men), .wen(im_wen), .addr(im_addr),
         .din(im_din), .bm(im_bm), .dout(im_dout));
-    sram_wrap #(.MEM_KIND(MEM_KIND)) u_dmem (.clk(clk), .men(dm_men), .wen(dm_wen), .addr(dm_addr),
+    sram_wrap #(.MEM_KIND(MEM_KIND), .INIT_FILE(DMEM_INIT)) u_dmem (.clk(clk), .men(dm_men), .wen(dm_wen), .addr(dm_addr),
         .din(dm_din), .bm(dm_bm), .dout(dm_dout));
 
     // every pad output comes straight from a flop (design rule 4)

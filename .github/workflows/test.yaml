@@ -45,6 +45,9 @@ jobs:
           make
           python -m cocotb_tools.check_results results.xml
 
+      - name: FPGA wrapper simulation (ZedBoard top, block RAM, boot ROM over the Pmod host)
+        run: make -C fpga/sim
+
       - name: Test Summary
         uses: test-summary/action@v2.4
         with:
