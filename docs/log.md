@@ -120,3 +120,39 @@ PDK version changes.
 - Mutations: 10 seeded LA bugs (dt step, mask, prescale, POST count, TIDX, DMEM priority,
   marker thread, WRAP, TTIME, first-word dt) are all caught by the directed tests.
 - Area (yosys, slow lib, flat): 413k -> 433k um2 (pe_la 20.2k).
+
+## 2026-12-07: R5, boot ROM and ATTN
+
+- Boot ROM (docs/bootrom.md): 32 instructions from fw/bootrom.s, generated into src/pe_bootrom.vh
+  by tools/gen_rom.py (CI checks it). Fetch-mapped at PC 0-31 while ROMSEL = 1 (reset value);
+  ROM fetches use no IMEM cycle. ROMSEL is CSR 0x75, host-only, refused while a thread runs.
+  The program: T0 UART TX sends "PE\n" and echoes; T1 UART RX forwards frames by mailbox.
+  No loads or stores, so it runs with dead SRAM.
+- ATTN pin wired: ATTN_EN (0x76) selects EVF7, LA done, ILLEGAL/OWNERR.
+- Tests: test.py test_bootrom_uart (no SRAM writes, cocotbext-uart checks "PE\n" and an echo,
+  ROMSEL refused while running, ROMSEL = 0 returns PC 0 to IMEM); test_attn; core-level ROM
+  lockstep with O0 looped to I8 and the wave decoded as 8N1. The bench clears ROMSEL at start.
+- Area: unchanged within noise (433k um2): the ROM is a few hundred gates.
+
+## 2026-12-08: P2, hybrid match unit
+
+- Match unit (docs/match.md): 4-entry CAM {value, care mask, source, action} on the port 0-3
+  RX words, the 16 input pins (rising match) or MATCH; actions set an event flag, trigger the
+  LA (tag 0x80+entry) or fire a port's START (new PSTART source 2, "on match event").
+  Hit registered at the end of the key cycle, action in the next cycle. Sequence trigger over
+  entries 0..S with a per-stage timeout. DMEM lookup: a port's RX word (shift, width) indexes a
+  bitmap or a 2-bit table; one pending key, MISSED; DMEM priority owner > LA > lookup > host.
+- `MATCH rd, rs` (rs in [5:3]) for every thread: rd = {hit, 0, index}, Z = miss. Owner of the
+  CSRs (0x80-0x93) is HOWN[7:6]; HOWN is 8 bits now. `HAS_MATCH = 0` keeps SC-17 behaviour.
+- Tests (test_match.py): MATCH priority/masks/Z from owner and non-owner plus OWNERR; pins
+  rising-match flag with exact WEV wake cycle; 3-stage sequence with the timeout boundary
+  (gap 30 fires, 31 does not) and out-of-order keys; lookup bitmap and 2-bit with flags, the
+  LA marker 0x92 and LKSTAT; four threads storing in every cycle keep their spacing while the
+  lookup waits and sets MISSED; PSTART event with TX bit 0 on the pin at key + 2. Random
+  lockstep with a match-heavy generator (CAM, pins, MATCH, sequence, lookups, PSTART events);
+  the port lockstep also mixes in match operations and the bench compares the match CSRs.
+- Mutations: 12 RTL bugs caught; 6 spec-level bugs put into both RTL and model (level instead
+  of rising, timeout off by one, highest index wins, 2-bit index, lookup ignoring the owner,
+  event start a cycle late) caught by the directed oracles.
+- Area (yosys, slow lib, flat): 433k -> 471k um2 (pe_match 34.4k: 272 flops = 13.3k, CSR read
+  mux ~3.4k, lookup key path ~4k). Above the v3 estimate of 21k.

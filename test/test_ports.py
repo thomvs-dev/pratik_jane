@@ -31,7 +31,7 @@ async def port_run(dut, srcs, cycles, stim=None, bases=None, host_csrs=(), r7_ah
     for src, base in zip(srcs, bases):
         for a, w in assemble(src, base=base).items():
             imem[a] = w
-    model = Model()
+    model = Model(romsel=False)
     model.imem = list(imem)
     model.idx0 = 1
     model.pins_in = stim

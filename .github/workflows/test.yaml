@@ -23,13 +23,13 @@ jobs:
         run: pip install -r test/requirements.txt pyyaml
 
       - name: Generated files up to date (S7)
-        run: python tools/gen.py --check
+        run: python tools/gen.py --check && python tools/gen_rom.py --check
 
       - name: Lint (Verilator)
         run: |
           cd src
           verilator --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME -I. \
-            --top-module tt_um_thomvs_pe tt_um_thomvs_pe.v pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
+            --top-module tt_um_thomvs_pe tt_um_thomvs_pe.v pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v pe_match.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
 
       - name: Core tests (directed + lockstep against the model)
         run: |
@@ -44,6 +44,9 @@ jobs:
           make clean
           make
           python -m cocotb_tools.check_results results.xml
+
+      - name: FPGA wrapper simulation (ZedBoard top, block RAM, boot ROM over the Pmod host)
+        run: make -C fpga/sim
 
       - name: Test Summary
         uses: test-summary/action@v2.4

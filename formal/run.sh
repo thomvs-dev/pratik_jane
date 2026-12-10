@@ -32,7 +32,7 @@ echo "== netlist checks (S4, S5, S6, S10, S11, F31 outputs)"
 mkdir -p work
 cp ../src/*.v ../src/*.vh work/
 cat > work/n.ys <<'YS'
-read_verilog -I. -DSYNTHESIS tt_um_thomvs_pe.v pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
+read_verilog -I. -DSYNTHESIS tt_um_thomvs_pe.v pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v pe_match.v host_spi.v sram_wrap.v rst_sync.v sram_bb.v
 chparam -set MEM_KIND 1 tt_um_thomvs_pe
 hierarchy -check -top tt_um_thomvs_pe
 prep -flatten -top tt_um_thomvs_pe

@@ -1,0 +1,4 @@
+build/
+sim/tb_zed.vvp
+sim/sim.log
+sim/*.hex

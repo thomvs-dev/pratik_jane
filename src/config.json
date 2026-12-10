@@ -33,7 +33,7 @@
   "//": "https://tinytapeout.com/faq/#how-can-i-map-an-additional-external-clock-to-one-of-the-gpios",
   "CLOCK_PORT": "clk",
 
-  "//": "src/pe_isa.vh (generated from spec/isa.yaml) is included by the RTL",
+  "//": "src/pe_isa.vh (generated from spec/isa.yaml) and src/pe_bootrom.vh (from fw/bootrom.s) are included by the RTL",
   "VERILOG_INCLUDE_DIRS": ["dir::"],
 
   "//": "======== IHP SRAM macros: two RM_IHPSG13_1P_512x32_c2_bm_bist (IMEM, DMEM) ========",

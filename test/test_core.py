@@ -33,7 +33,8 @@ CYCLES = int(os.environ.get("LOCKSTEP_CYCLES", "3000"))
 
 
 CRC_CSRS = [0x40, 0x41, 0x42, 0x43, 0x44, 0x48, 0x49, 0x4A, 0x4B, 0x4C]
-LA_CSRS = list(range(0x60, 0x68)) + [0x68]
+LA_CSRS = list(range(0x60, 0x68)) + [0x68, 0x75, 0x76]   # + ROMSEL, ATTN_EN
+MT_CSRS = list(range(0x80, 0x94)) + [0x9F]                # match unit (docs/match.md)
 PORT_CSRS = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2F]
 
 
@@ -72,7 +73,7 @@ class Bench:
         self.pin_trace = []
         self.outs = {}            # cycle -> pins_out (for loopback stimulus)
 
-    async def start(self, clock=True):
+    async def start(self, clock=True, rom=False):
         d = self.dut
         if clock:                      # cocotb stops the clock at the end of each test
             Clock(d.clk, 10, unit="ns").start()
@@ -88,6 +89,8 @@ class Bench:
         cocotb.start_soon(self.monitor())
         if self.pins:
             cocotb.start_soon(self.drive_pins())
+        if not rom:
+            await self.op(D_CSR_WR, addr=K.CSR_ROMSEL, wdata=0)  # fetch PC 0-31 from IMEM, not the boot ROM
 
     async def drive_pins(self):
         d = self.dut
@@ -187,7 +190,7 @@ class Bench:
         st["pinown"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_PINOWN_LO, K.CSR_PINOWN_HI)]
         st["odfl"] = [(await self.op(D_CSR_RD, addr=a))[0] for a in (K.CSR_ODEN, K.CSR_FILT)]
         st["hown"] = (await self.op(D_CSR_RD, addr=K.CSR_HOWN))[0]
-        for a in CRC_CSRS + LA_CSRS:          # CRC units keep snooping running ports
+        for a in CRC_CSRS + LA_CSRS + MT_CSRS:   # CRC units keep snooping running ports
             v, _, when = await self.op(D_CSR_RD, addr=a)
             st["port"].append((when - 1, None, a, v))
         return st
@@ -289,7 +292,41 @@ def random_insn(rng):
     return w
 
 
-def port_program(rng, t):
+def match_op(rng, lit, wide=False):
+    """One random match-unit operation (assembly lines). Keys come from the ports' RX words,
+    the pins and MATCH; actions set flags, trigger the LA and fire event PSTARTs."""
+    c = rng.randrange(8)
+    k = rng.randrange(4)
+    if c == 0:
+        return (lit("r1", rng.getrandbits(16)) + [f"csrw r1, MT_VAL{k}"] +
+                lit("r1", rng.choice([0, 0, 1, 3, 0x11, 0xF] if wide else [0, 1, 3, 0xF, 0xFF, rng.getrandbits(16)])) +
+                [f"csrw r1, MT_MASK{k}"])
+    if c == 1:
+        src = rng.choice([1, 2, 3, 4, 5, 5, 6, 6, 0, 7])
+        cfgv = src | rng.choice([0, 1, 2, 3, 4, 5]) << 3 | rng.randrange(8) << 6
+        return lit("r1", cfgv) + [f"csrw r1, MT_CFG{k}"]
+    if c == 2:
+        return (lit("r1", rng.getrandbits(3)) + ["csrw r1, MT_SEQ"] +
+                lit("r1", rng.choice([0, 3, 10, 40, rng.getrandbits(16)])) + ["csrw r1, MT_SEQTO"])
+    if c == 3:
+        wm1 = rng.choice([3, 4, 5, 7]) if wide else rng.randrange(16)
+        lk = (rng.randrange(4) | (rng.random() < 0.8) << 3 | rng.getrandbits(1) << 4 |
+              rng.choice([0, 0, 2, 5]) << 5 | wm1 << 9)
+        lkb = rng.choice([0x300, 0x301, 0x320]) if wide else rng.randrange(1024)
+        return (lit("r1", lkb) + ["csrw r1, MT_LKBASE"] + lit("r1", lk) + ["csrw r1, MT_LKCFG"] +
+                lit("r1", rng.getrandbits(15)) + ["csrw r1, MT_LKACT"])
+    if c == 4:
+        pre = lit("r1", cfg_insn := 6 | rng.choice([0, 1, 2]) << 3) + [f"csrw r1, MT_CFG{k}"] if wide else []
+        return pre + lit("r2", rng.getrandbits(16)) + ["match r5, r2", f"st r5, [r0+{rng.randrange(64)}]"]
+    if c == 5:
+        reg = rng.choice(["MT_HIT", "MT_SEQ", "MT_LKSTAT", "MT_LKSTAT", "MT_CFG0"])
+        return [f"csrr r5, {reg}", f"st r5, [r0+{rng.randrange(64)}]"]
+    if c == 6:
+        return lit("r1", rng.getrandbits(6)) + ["csrw r1, MT_HIT"]
+    return [f"wev {rng.randrange(8)}"] if rng.random() < 0.1 else [f"cev {rng.randrange(8)}"]
+
+
+def port_program(rng, t, p_match=0.0):
     """Structured random port program for thread t (assembly text, base t*256)."""
     base = t * 256
     L = [f"ldi r0, {t * 64}"]
@@ -301,7 +338,8 @@ def port_program(rng, t):
         L += [f"ldi r1, {own & 0xFF}", f"ldih r1, {own >> 8 & 0xFF}", "csrw r1, PINOWN_LO"]
         L += [f"ldi r1, {own >> 16 & 0xFF}", f"ldih r1, {own >> 24 & 0xFF}", "csrw r1, PINOWN_HI"]
         # CRC A to thread 0 or 2, B to 1 or 3: threads mostly use unit t & 1 (see op 17/18)
-        L += [f"ldi r1, {rng.choice([0, 2]) | rng.choice([1, 3]) << 2}", "csrw r1, HOWN"]
+        hown = rng.choice([0, 2]) | rng.choice([1, 3]) << 2 | rng.randrange(4) << 6
+        L += [f"ldi r1, {hown & 0xFF}", "csrw r1, HOWN"]
     L.append("top:")
 
     def lit(reg, v):
@@ -327,6 +365,8 @@ def port_program(rng, t):
         return out
 
     def op():
+        if p_match and rng.random() < p_match:
+            return match_op(rng, lit)
         c = rng.randrange(20)
         n = rng.randint(1, 16)
         if c == 0:
@@ -391,9 +431,11 @@ def port_program(rng, t):
                 out.insert(len(out) - 1, f"crc {u}, r2, {rng.randint(9, 16)}")
             reg = rng.choice(["VAL_LO", "VAL_HI", "CFG"])
             return out + [f"csrr r5, CRC{'B' if u else 'A'}_{reg}", f"st r5, [r0+{rng.randrange(64)}]"]
+        if c == 13:          # match unit (docs/match.md): config, MATCH, status
+            return match_op(rng, lit)
         if c == 19:          # helper ownership and OWNERR
             if rng.random() < 0.25:
-                return [f"ldi r1, {rng.getrandbits(6)}", "csrw r1, HOWN"]
+                return [f"ldi r1, {rng.getrandbits(8)}", "csrw r1, HOWN"]
             return ["csrr r5, TSTAT", f"st r5, [r0+{rng.randrange(64)}]", "ldi r1, 2", "csrw r1, TSTAT"]
         return ["pull r4", f"st r4, [r0+{rng.randrange(64)}]"] if rng.random() < 0.3 else ["nop"]
 
@@ -432,7 +474,7 @@ async def lockstep_case(bench, rng, use_table, log):
         imem[base] = assemble(f"djnz r{rng.randrange(1, 7)}, {base}", base=base).get(base, imem[base])
     dmem = [rng.getrandbits(16) for _ in range(1024)]
     regs = [[rng.getrandbits(16) if rng.random() < 0.7 else rng.randrange(4) for _ in range(8)] for _ in range(4)]
-    model = Model()
+    model = Model(romsel=False)
     model.imem, model.dmem = list(imem), list(dmem)
     model.regs = [list(r) for r in regs]
     model.idx0 = 1
@@ -468,13 +510,15 @@ async def port_lockstep_case(bench, rng, log):
     imem = [0] * 1024
     pcs = []
     for t in range(4):
-        src, base = port_program(rng, t)
-        prog = assemble(src, base=base)
-        assert max(prog) < base + 256, "port program too long"
+        while True:                       # draw again if the program does not fit in 256 words
+            src, base = port_program(rng, t)
+            prog = assemble(src, base=base)
+            if max(prog) < base + 256:
+                break
         for a, w in prog.items():
             imem[a] = w
         pcs.append(base)
-    model = Model()
+    model = Model(romsel=False)
     model.imem = list(imem)
     model.idx0 = 1
     mouts = {}
@@ -537,7 +581,7 @@ async def run_prog(dut, src_per_thread, cycles=400, table=None, regs=None):
         pcs.append(base)
         for a, w in assemble(src, base=base).items():
             imem[a] = w
-    model = Model()
+    model = Model(romsel=False)
     model.imem = list(imem)
     model.idx0 = 1
     await b.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
@@ -706,6 +750,48 @@ async def test_sched_csrs_and_errors(dut):
 
 
 @cocotb.test()
+async def test_bootrom_lockstep(dut):
+    """R5 boot ROM in lockstep: ROMSEL = 1 from reset, IMEM all zero. T0 sends "PE\\n" on O0,
+    which is looped back to I8, T1 receives the frames and T0 echoes them. The retire trace
+    proves the RTL ROM holds fw/bootrom.s; the pin wave is decoded independently."""
+    outs = {}
+    b = Bench(dut, pins=lambda n: (outs.get(n - 2, 0) & 1) << 8)
+    b.outs = outs
+    await b.start(rom=True)
+    model = Model()
+    model.idx0 = 1
+    mouts = {}
+    model.pins_in = lambda n: (mouts.get(n - 2, 0) & 1) << 8
+    model.pin_hook = mouts
+    await b.load([0] * 1024, [0] * 1024, [[0] * 8 for _ in range(4)])   # defined readback values
+    for t in range(2):
+        await b.op(D_REG_WR, thread=t, addr=6, wdata=8)
+        model.regs[t][6] = 8
+    await b.op(D_REG_WR, thread=1, addr=8, wdata=22)
+    model.pc[1] = 22
+    await b.run(0x3)
+    await b.wait(2500)
+    await b.halt(0xF)
+    await b.wait(8)
+    st = await b.readback()
+    replay(model, b.events, await b.now(), st)
+    compare(model, st, b.trace, dut._log)
+    compare_pins(model, b.pin_trace)
+    assert (await b.op(D_CSR_RD, addr=K.CSR_ROMSEL))[0] == 1
+    # decode O0 as 8N1 at 8 cycles per bit (idle high once SETOE ran)
+    wave = [o & 1 for _, o, _ in b.pin_trace]
+    got, i = [], 0
+    while i < len(wave) - 80:
+        if wave[i] == 1 and wave[i + 1] == 0:
+            c = i + 1 + 4
+            got.append(sum(wave[c + 8 * (k + 1)] << k for k in range(8)))
+            i = c + 8 * 9
+        else:
+            i += 1
+    assert got[:6] == list(b"PE\nPE\n"), got
+
+
+@cocotb.test()
 async def test_borrowing(dut):
     """T-SCHED / F29 shape: borrow guard rules 2 and 3, borrowed cycles only from halted owners."""
     spin = "x: addi r1, r1, 1\n jmp x"
@@ -730,7 +816,7 @@ async def test_borrowing(dut):
             for a, w in assemble(spin, base=t * 256).items():
                 imem[a] = w
         await b.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
-        model = Model()
+        model = Model(romsel=False)
         model.imem, model.idx0 = list(imem), 1
         for t in range(4):
             await b.op(D_REG_WR, thread=t, addr=8, wdata=t * 256)

@@ -35,7 +35,8 @@ module pe_la (
     input  wire        mem_free,
     output wire        mem_we,
     output wire [8:0]  mem_addr,
-    output wire [31:0] mem_din
+    output wire [31:0] mem_din,
+    output wire        done             // DONE and the FIFO drained (ATTN source)
 );
     localparam [1:0] S_IDLE = 2'd0, S_ARMED = 2'd1, S_TRIG = 2'd2, S_DONE = 2'd3;
 
@@ -80,6 +81,7 @@ module pe_la (
     assign mem_we   = drain;
     assign mem_addr = (base & ~msk) | wptr;
     assign mem_din  = f0;
+    assign done     = st == S_DONE && fcnt == 2'd0;
 
     always @(*) begin
         case (ra)

@@ -73,7 +73,7 @@ class Host:
         return rx[4] << 8 | rx[5]
 
 
-async def start(dut):
+async def start(dut, rom=False):
     cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())
     dut.ena.value = 1
     dut.ui_in.value = 0b0100_0000
@@ -82,7 +82,10 @@ async def start(dut):
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 10)
-    return Host(dut)
+    h = Host(dut)
+    if not rom:                                   # programs at PC 0-31 come from IMEM
+        await h.xfer([K.HC_WR_CSR, 0, K.CSR_ROMSEL, 0, 0])
+    return h
 
 
 @cocotb.test()
@@ -267,6 +270,78 @@ async def test_uart(dut):
     assert all(w == (0x200 | b << 1) for w, b in zip(raw, rx_msg)), "start 0 and stop 1 in every frame"
     pstat = await h.rd_csr(1, K.CSR_PSTAT)
     assert pstat >> 8 & 0x7F == 0, f"no sticky errors on the RX port, PSTAT {pstat:#x}"
+
+
+@cocotb.test()
+async def test_bootrom_uart(dut):
+    """T-MEM-05 / H3 shape: ROMSEL = 1 after reset. With IMEM and DMEM never written (dead
+    SRAM), the boot ROM prints "PE\\n" and echoes bytes, checked with cocotbext-uart. Then
+    ROMSEL = 0 makes PC 0 fetch IMEM again, and ROMSEL writes while a thread runs are refused."""
+    from cocotbext.uart import UartSink, UartSource
+    h = await start(dut, rom=True)
+    assert await h.rd_csr(0, K.CSR_ROMSEL) == 1
+    pdiv = 54                                     # 50 MHz / 54 = 925926 baud
+    for t in range(2):
+        await h.xfer([K.HC_WR_THREAD, t, 6, 0, pdiv])
+    await h.xfer([K.HC_SET_PC, 1, 0, 22])
+    sink = UartSink(dut.uart_tx, baud=50e6 / pdiv, bits=8)
+    source = UartSource(dut.uart_rx, baud=50e6 / pdiv, bits=8)
+    await h.xfer([K.HC_RUN, 0x3])
+    rx = await h.xfer([K.HC_WR_CSR, 0, K.CSR_ROMSEL, 0, 0])
+    assert await h.rd_csr(0, K.CSR_ROMSEL) == 1, "ROMSEL changed while threads run"
+    await ClockCycles(dut.clk, 2000)
+    msg = b"echo \x00\xff\x5a"
+    await source.write(msg)
+    await with_timeout(source.wait(), 400, "us")
+    await ClockCycles(dut.clk, 1500)
+    got = bytes(sink.read_nowait(sink.count()))
+    assert got == b"PE\n" + msg, got
+    # back to IMEM: a program at PC 0 now runs from SRAM
+    await h.xfer([K.HC_HALT, 0xF])
+    prog = assemble("ldi r3, 0x77\nhalt")
+    await h.wr_mem(K.HC_WR_IMEM, 0, [prog[0], prog[1]])
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_ROMSEL, 0, 0])
+    assert await h.rd_csr(0, K.CSR_ROMSEL) == 0
+    await h.xfer([K.HC_SET_PC, 2, 0, 0])
+    await h.xfer([K.HC_RUN, 0x4])
+    await ClockCycles(dut.clk, 200)
+    assert await h.rd_thread(2, 3) == 0x77
+
+
+@cocotb.test()
+async def test_attn(dut):
+    """ATTN pin (uo[6]): event flag 7 raised and cleared by a thread, LA done, and nothing while
+    ATTN_EN is 0."""
+    h = await start(dut)
+    attn = lambda: int(dut.uo_out.value) >> 6 & 1
+    await load_and_run(dut, h, """
+        sev 7
+        ldi r2, 40
+    a:  djnz r2, a
+        ldi r1, 1
+        csrw r1, ATTN_EN
+        ldi r2, 40
+    b:  djnz r2, b
+        cev 7
+        halt
+    """)
+    seen = []
+    for _ in range(1200):
+        await ClockCycles(dut.clk, 1)
+        seen.append(attn())
+    assert seen[0] == 0 and 1 in seen and seen[-1] == 0, "EVF7 ATTN while enabled only"
+    i = seen.index(1)
+    assert all(seen[i:i + 100]), "ATTN held while EVF7 is set"
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_ATTN_EN, 0, 2])
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_LA_CTRL, 0, 1])          # ARM, POST = 0
+    await ClockCycles(dut.clk, 20)
+    assert attn() == 0
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_LA_CTRL, 0, 4])          # FORCE -> DONE
+    await ClockCycles(dut.clk, 20)
+    assert attn() == 1
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_ATTN_EN, 0, 0])
+    await ClockCycles(dut.clk, 5)
+    assert attn() == 0
 
 
 async def load_and_run(dut, h, src, dmem=None, mask=0x1):

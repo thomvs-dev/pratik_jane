@@ -20,7 +20,8 @@ so this is an estimate. The real answer comes from the `gds` workflow (LibreLane
 | slow | 15 ns | -0.21 ns | 66 MHz does not hold at the slow corner |
 
 Pre-layout logic area: about 160K um2 of standard cells (1,322 flops) plus two 79.7K um2 macros,
-about 28% of the 8x4 die. The ports, CRC, LCU, LA and match unit are not in yet.
+about 28% of the 8x4 die. That was the core alone; with the ports, CRC, LCU, LA and match unit
+the yosys estimate is 471K um2 of standard cells (2026-12-08, docs/log.md).
 
 ## What this means
 

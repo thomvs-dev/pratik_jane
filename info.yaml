@@ -26,6 +26,7 @@ project:
     - "pe_crc.v"
     - "pe_lcu.v"
     - "pe_la.v"
+    - "pe_match.v"
     - "sram_wrap.v"
     - "sram_bb.v"
 

@@ -2,7 +2,7 @@
 
 Syntax, one instruction per line, ';' or '#' comments, 'label:' definitions:
   nop | halt | sev f | cev f | wev f | trig n | jr rs | gett rd | waitt rs
-  send rs, t | sendnb rs, t | recv rd | recvnb rd | match rd
+  send rs, t | sendnb rs, t | recv rd | recvnb rd | match rd, rs
   add|sub|and|or|xor|sll|srl|sra rd, rs, rt
   addi rd, rs, imm6           ldi rd, imm8          ldih rd, imm8
   cmpi|andi|slli|srli|srai|bset|bclr|btst rd, imm6
@@ -62,7 +62,7 @@ BCC = {"bz": K.BCC_Z, "bnz": K.BCC_NZ, "bc": K.BCC_C, "bnc": K.BCC_NC}
 SYS0 = {"nop": K.SYS_NOP, "halt": K.SYS_HALT}
 SYSF = {"sev": K.SYS_SEV, "cev": K.SYS_CEV, "wev": K.SYS_WEV, "trig": K.SYS_TRIG}
 SYSR = {"jr": K.SYS_JR, "gett": K.SYS_GETT, "waitt": K.SYS_WAITT, "recv": K.SYS_RECV,
-        "match": K.SYS_MATCH, "getts": K.SYS_GETTS, "setpt": K.SYS_SETPT, "push": K.SYS_PUSH,
+        "getts": K.SYS_GETTS, "setpt": K.SYS_SETPT, "push": K.SYS_PUSH,
         "pull": K.SYS_PULL}
 PINS = {"setp": K.PINS_SETP, "outp": K.PINS_OUTP, "inp": K.PINS_INP, "setoe": K.PINS_SETOE}
 PCTL = {"start_tx": K.PCTL_START_TX, "start_rx": K.PCTL_START_RX, "start_txrx": K.PCTL_START_TXRX,
@@ -78,6 +78,10 @@ def encode(mn, ops, pc, labels):
         return sys_(SYSF[mn], _chk(_num(ops[0]), 0, 255 if mn == "trig" else 7, "arg"))
     if mn in SYSR:
         return sys_(SYSR[mn], _reg(ops[0]))
+    if mn == "match":                         # match rd, rs (rs defaults to rd)
+        rd = _reg(ops[0])
+        rs = _reg(ops[1]) if len(ops) > 1 else rd
+        return sys_(K.SYS_MATCH, rs << 3 | rd)
     if mn in ("recvnb", "pushnb", "pullnb"):
         sub = {"recvnb": K.SYS_RECV, "pushnb": K.SYS_PUSH, "pullnb": K.SYS_PULL}[mn]
         return sys_(sub, 0x80 | _reg(ops[0]))
