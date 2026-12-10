@@ -1,0 +1,28 @@
+// Behavioural stand-ins for the Xilinx primitives used by top_zed (simulation only;
+// Vivado uses the real cells). The MMCM stub makes exact 48 and 40 MHz clocks.
+`timescale 1ps/1ps
+module MMCME2_BASE #(
+    parameter real CLKIN1_PERIOD = 10.0, parameter integer DIVCLK_DIVIDE = 1,
+    parameter real CLKFBOUT_MULT_F = 9.6, parameter real CLKOUT0_DIVIDE_F = 20.0,
+    parameter integer CLKOUT1_DIVIDE = 24
+) (
+    input CLKIN1, input CLKFBIN, output CLKFBOUT, output CLKFBOUTB, input RST, input PWRDWN,
+    output reg CLKOUT0, output CLKOUT0B, output reg CLKOUT1, output CLKOUT1B, output CLKOUT2,
+    output CLKOUT2B, output CLKOUT3, output CLKOUT3B, output CLKOUT4, output CLKOUT5,
+    output CLKOUT6, output reg LOCKED
+);
+    real vco_ps = CLKIN1_PERIOD * 1000.0 * DIVCLK_DIVIDE / CLKFBOUT_MULT_F;
+    initial begin CLKOUT0 = 0; CLKOUT1 = 0; LOCKED = 0; #200000 LOCKED = 1; end
+    always #(vco_ps * CLKOUT0_DIVIDE_F / 2.0) CLKOUT0 = !CLKOUT0;
+    always #(vco_ps * CLKOUT1_DIVIDE / 2.0) CLKOUT1 = !CLKOUT1;
+    assign CLKFBOUT = CLKIN1;
+endmodule
+
+module BUFGMUX_CTRL (input I0, input I1, input S, output O);
+    assign O = S ? I1 : I0;
+endmodule
+
+module IOBUF (input I, input T, output O, inout IO);
+    assign IO = T ? 1'bz : I;
+    assign O = IO;
+endmodule
