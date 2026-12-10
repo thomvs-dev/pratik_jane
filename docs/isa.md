@@ -31,7 +31,7 @@ change them here first, then in the RTL and the model.
 | SLL, SRL, SRA and the immediate forms **(new)** | result == 0 | last bit shifted out (0 for a shift of 0) |
 | BTST | !bit | unchanged |
 | PAR rs | unchanged | parity of rs |
-| MATCH (HAS_MATCH=0) | 1 | unchanged |
+| MATCH rd, rs | 1 on a miss ([match.md](match.md)) | unchanged |
 | SENDNB, RECVNB **(new)** | unchanged | 1 on failure, 0 on success |
 | everything else (MOV, ADDI, LDI, LDIH, BSET, BCLR, LD, ST, DJNZ, CALL, GETT, blocking SEND/RECV) | unchanged | unchanged |
 
@@ -68,9 +68,10 @@ change them here first, then in the RTL and the model.
 | 0x40 to 0x4F | CRC A and B | [crc.md](crc.md); owner only |
 | 0x50 to 0x53 | LCU_CFG, LCU_SBITS, LCU_TPIDL, LCU_STAT | [lcu.md](lcu.md); owner only |
 | 0x60 to 0x67 | LA_CFG, LA_MASK, LA_BASE, LA_POST, LA_CTRL, LA_PTR, LA_TIDX, LA_TTIME | [la.md](la.md); any thread and the host |
+| 0x80 to 0x93 | MT_VAL0..3, MT_MASK0..3, MT_CFG0..3, MT_HIT, MT_SEQ, MT_SEQTO, MT_LKBASE, MT_LKCFG, MT_LKACT, MT_LKSTAT | [match.md](match.md); owner (HOWN[7:6]) and the host |
 | 0x75 | ROMSEL | [0] boot ROM at PC 0-31, reset 1; host-only write while all threads halted ([bootrom.md](bootrom.md)) |
 | 0x76 | ATTN_EN | ATTN pin sources: [0] EVF7, [1] LA done, [2] ILLEGAL/OWNERR ([bootrom.md](bootrom.md)) |
-| 0x70 to 0x74 | PINOWN_LO/HI, ODEN, FILT, HOWN | global pin and helper ownership |
+| 0x70 to 0x74 | PINOWN_LO/HI, ODEN, FILT, HOWN | global pin and helper ownership (HOWN [7:6] = match unit) |
 | other | | read 0, writes ignored |
 
 ## Scheduler

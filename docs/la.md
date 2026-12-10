@@ -57,7 +57,9 @@ here first.
 
 - **ARM** (`PCTL LA_ARM`, or `LA_CTRL` bit 0 by a thread or the host): from any state, empties
   the FIFO, clears PTR, TIDX, OVF and WRAP, and goes to ARMED. Words still in the FIFO are lost.
-- **Trigger**, only in ARMED: `TRIG tag` from any thread (its marker is the trigger word), or
+- **Trigger**, only in ARMED: `TRIG tag` from any thread (its marker is the trigger word), a
+  match-unit LA action (tag 0x80-0x83 for CAM entries, 0x90-0x93 for lookup results, thread
+  field 0; a `TRIG` in the same cycle wins, [match.md](match.md)), or
   FORCE (`LA_CTRL` bit 2 by a thread or the host). The pattern trigger of v2 is not here: the
   match unit's LA-pin source and sequence trigger provide it (v3 section 13) **(new, per the
   v3 cut list)**.

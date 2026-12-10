@@ -49,6 +49,7 @@ class Port:
         # transfer
         self.tx = False
         self.rx = False
+        self.rxw = None
         self.wait_edge = False
         self.acc = 0
         self.tsr = 0
@@ -92,7 +93,7 @@ class Port:
         return dict(tx_full=len(self.txf) == self.DEPTH, rx_empty=not self.rxf, busy=self.busy,
                     pend=self.pend is not None,
                     pend_start=self.pend is not None and self.pend["kind"] == "start",
-                    start_at_t=(self.pstart & 3) == 1)
+                    start_at_t=(self.pstart & 3) in (1, 2))
 
     # ------------------------------------------------------------ reads
     def pull_head(self):
@@ -173,8 +174,9 @@ class Port:
         self.pts = (now + 1) & M16
 
     # ------------------------------------------------------------ one cycle
-    def end_cycle(self, now, pins_in, cmd, wcmd=None, run=True, lcu=None):
+    def end_cycle(self, now, pins_in, cmd, wcmd=None, run=True, lcu=None, mt_ev=False):
         self._sets = set()
+        self.rxw = None                            # RX word ending this cycle (match unit)
         self._lcu = lcu if lcu is not None and lcu.on(self) else None
         self.sn_tx = self.sn_rx = None
         win = self.inwin(pins_in)
@@ -255,6 +257,7 @@ class Port:
                     frame_left = self.frame == 0 or self.words < self.frame
                     if self.rx:
                         word = (self.rsr >> (16 - self.n)) if self.lsb else self.rsr & ((1 << self.n) - 1)
+                        self.rxw = word
                         if rx_len0 == self.DEPTH:
                             self._set('over')
                         else:
@@ -306,7 +309,8 @@ class Port:
 
         # ---- pending slot firing (STOP empties it first)
         fire = None
-        if self.pend is not None and not stop and (self.pend["late"] or (now & M16) == self.pend["T"]):
+        if self.pend is not None and not stop and (
+                mt_ev if self.pend.get("ev") else (self.pend["late"] or (now & M16) == self.pend["T"])):
             fire, self.pend = self.pend, None
         if fire is not None:
             if fire["kind"] == "setp":
@@ -338,8 +342,9 @@ class Port:
         elif kind == "pctl":
             act, imm = cmd["act"], cmd["imm"]
             if act in (K.PCTL_START_TX, K.PCTL_START_RX, K.PCTL_START_TXRX):
-                if imm >> 5 & 1 and (self.pstart & 3) == 1:
-                    self.accept_timed(now, dict(kind="start", act=act, val=clamp_n(imm)))
+                if imm >> 5 & 1 and (self.pstart & 3) in (1, 2):
+                    self.accept_timed(now, dict(kind="start", act=act, val=clamp_n(imm),
+                                                ev=(self.pstart & 3) == 2))
                 else:
                     self.begin(act, clamp_n(imm), now)
             elif act == K.PCTL_STOP:
@@ -384,7 +389,7 @@ class Port:
 
     def accept_timed(self, now, p):
         d = (self.pt - now) & M16
-        late = d == 0 or d >= 0x8000
+        late = (d == 0 or d >= 0x8000) and not p.get("ev")    # a match-event START is never late
         p.update(T=self.pt, late=late)
         self.pend = p
         if late:

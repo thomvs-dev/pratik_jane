@@ -33,8 +33,10 @@ the input filters (sections at the end). Mode 5-7 behave as GPIO.
   - otherwise (`d == 0`, `d >= 2^15`): it fires in cycle `a+1` and sets LATE.
 - One pending slot per port. A timed operation **blocks in RD** while the slot is full
   (T-TIME-04: order kept, nothing lost). The slot is free again from the cycle after it fires.
-- PSTART[1:0] = 0 (immediate), 2 and 3 (reserved) make a START with imm[5]=1 behave as an
-  immediate START. Source 2 (LCU event) is not built: turnaround uses PTS + a timed START
+- PSTART[1:0] = 2 (P2): a START with imm[5]=1 waits in the pending slot for the match unit's
+  PSTART action for this port and begins in that cycle; never LATE ([match.md](match.md)).
+- PSTART[1:0] = 0 (immediate) and 3 (reserved) make a START with imm[5]=1 behave as an
+  immediate START. An LCU-event source is not built: turnaround uses PTS + a timed START
   (docs/lcu.md). **(new)**
 
 ## GPIO
@@ -142,7 +144,7 @@ likewise PULL and an RX push.
 | 0x23 | POUTWIN | {count[8:4], base[3:2], 2'b00} |
 | 0x24 | PINWIN | {count[8:4], base[3:0]} |
 | 0x26 | PCOUNT | [4:0] reserved in R3 (bits per word come from START), [9:5] F |
-| 0x27 | PSTART | [1:0] start source; [15:4] LCU delay (R6) |
+| 0x27 | PSTART | [1:0] start source: 0 immediate, 1 at PT, 2 on match event (P2); [15:4] LCU delay (R6) |
 | 0x2A | PTS | read only |
 | 0x2B | PSTAT | [2:0] TX level (0-2), [5:3] RX level (0-2), [6] BUSY, [7] PEND, [8] LATE, [9] UNDERFLOW, [10] OVERFLOW, [11] EOP (LCU), [12] STUFFERR (LCU), [13] TIMEOUT, [14] CFGERR; bits 8-14 sticky, write 1 to clear; set wins over clear |
 | 0x2C | POUT | gout |

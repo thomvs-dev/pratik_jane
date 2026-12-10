@@ -29,6 +29,7 @@ from pe_port import Port
 from pe_crc import Crc
 from pe_lcu import Lcu
 from pe_la import La
+from pe_match import Match
 from pe_asm import assemble
 from pathlib import Path
 
@@ -96,7 +97,7 @@ class Model:
     pf2: int = 0
     _glob_w: dict = field(default_factory=dict)
     crcs: list = field(default_factory=lambda: [Crc(16), Crc(32)])   # R6 units A and B
-    hown: int = 0              # helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU
+    hown: int = 0              # helper owners [1:0] CRC A, [3:2] CRC B, [5:4] LCU, [7:6] match
     ownerr: list = field(default_factory=lambda: [0] * 4)
     _crc_ops: list = field(default_factory=lambda: [None, None])
     lcu: Lcu = field(default_factory=Lcu)
@@ -105,6 +106,8 @@ class Model:
     attn_en: int = 0                            # R5: ATTN sources (the pin itself is not modelled)
     la: La = field(default_factory=La)          # R7 logic analyzer (docs/la.md)
     _la_hw: list = field(default_factory=list)  # host LA CSR writes of the current cycle
+    mt: Match = field(default_factory=Match)    # P2 match unit (docs/match.md)
+    _mt_hw: list = field(default_factory=list)  # host match CSR writes of the current cycle
 
     # ------------------------------------------------------------ scheduler
     def entry(self, n):
@@ -183,6 +186,12 @@ class Model:
         ownerr_set = None
         la_w, la_trig, la_arm, la_stop = list(self._la_hw), None, False, False
         self._la_hw = []
+        mt_w = list(self._mt_hw)
+        self._mt_hw = []
+        mt_a = self.mt.actions()                 # from last cycle's registered hits (docs/match.md)
+        ev_set |= mt_a["flag"]
+        if mt_a["la"]:
+            la_trig = (mt_a["tag"], 0)
 
         # ---- LA DMEM write in a cycle no thread uses (owner > LA > host). Applied before the
         # RD phase, whose loads and stores are the hardware's EX accesses of cycle n+1.
@@ -191,6 +200,8 @@ class Model:
         if law is not None:
             a, w = law
             self.dmem[2 * a], self.dmem[2 * a + 1] = w & M16, w >> 16
+        # match lookup read in a DMEM cycle no thread and no LA uses (owner > LA > lookup > host)
+        self.mt.lookup_read(exop not in (K.OP_LD, K.OP_ST) and law is None, self.dmem)
 
         # ---- EX phase: instruction issued in n-2
         if self.ex_stage:
@@ -206,7 +217,11 @@ class Model:
                 elif sub == K.SYS_RECV and ex.get("recv"):
                     mb_clears.append(t)
                 elif sub == K.SYS_TRIG:
-                    la_trig = (insn & 0xFF, t)
+                    la_trig = (insn & 0xFF, t)             # the instruction wins the marker
+                elif sub == K.SYS_MATCH:
+                    hit, idx = self.mt.match(self.regs[t][insn >> 3 & 7])
+                    self.regs[t][insn & 7] = int(hit) << 15 | idx
+                    self.z[t] = int(not hit)
             elif op == K.OP_PCTL and (insn >> 8 & 15) == K.PCTL_LA_ARM:
                 la_arm = True
             elif op == K.OP_PCTL and (insn >> 8 & 15) == K.PCTL_LA_STOP:
@@ -215,6 +230,11 @@ class Model:
                 self.regs[t][insn >> 8 & 7] = self.csr_read(insn & 0xFF, t, thread_access=True)
             if op == K.OP_CSR and insn >> 11 & 1 and (insn & 0xF8) == 0x60:   # LA CSRs (docs/la.md)
                 la_w.append((insn & 7, self.regs[t][insn >> 8 & 7]))
+            if op == K.OP_CSR and (insn & 0xE0) == 0x80:          # match unit CSRs (docs/match.md)
+                if (self.hown >> 6 & 3) != t:
+                    ownerr_set = t
+                elif insn >> 11 & 1:
+                    mt_w.append((insn & 31, self.regs[t][insn >> 8 & 7]))
             if op == K.OP_CSR and (insn & 0xFC) == 0x50:          # LCU CSRs (docs/lcu.md)
                 if (self.hown >> 4 & 3) != t:
                     ownerr_set = t
@@ -264,11 +284,12 @@ class Model:
         lp = self.lcu.port
         for t in range(4):
             self.ports[t].end_cycle(n, pins, port_cmd[t], wait_cmd[t], self.running[t],
-                                    lcu=self.lcu if t == lp else None)
+                                    lcu=self.lcu if t == lp else None, mt_ev=bool(mt_a["pst"] >> t & 1))
         for off, v in self._lcu_w:
             self.lcu.csr_write(off, v)
         self._lcu_w = []
         self.la.end_cycle(n, raw, la_w, la_trig, la_arm, la_stop)
+        self.mt.end_cycle([p.rxw for p in self.ports], raw, mt_w)
         tx_ev = [p.sn_tx for p in self.ports]
         rx_ev = [p.sn_rx for p in self.ports]
         for u, c in enumerate(self.crcs):
@@ -375,9 +396,7 @@ class Model:
                 extra["pok"] = ok
                 if nb:
                     setf(c=not ok)
-            elif sub == K.SYS_MATCH:                # HAS_MATCH = 0 (SC-17)
-                r[a3] = 0
-                setf(z=1)
+            # MATCH: EX phase (it reads the CAM as it stands in its EX cycle)
             # NOP, HALT, SEV, CEV, GETT, TRIG and port sub-ops: nothing here
         elif op == K.OP_ALU:
             a, b, fn = r[rsi], r[rti], insn & 7
@@ -547,6 +566,10 @@ class Model:
             return self.lcu.csr_read(a & 3, lp, lp.inwin(self._pins()))
         if a & 0xF8 == 0x60:
             return self.la.csr_read(a & 7)
+        if a & 0xE0 == 0x80:
+            if thread_access and (self.hown >> 6 & 3) != t:
+                return 0
+            return self.mt.csr_read(a & 31)
         return {
             K.CSR_TID: t,
             K.CSR_TSTAT: self.ownerr[t] << 1 | self.illegal[t],
@@ -614,7 +637,7 @@ class Model:
             elif a == K.CSR_FILT:
                 self._glob_w["filt"] = v
             elif a == K.CSR_HOWN:
-                self._glob_w["hown"] = v & 0x3F
+                self._glob_w["hown"] = v & 0xFF
             elif a == K.CSR_ATTN_EN:
                 self._glob_w["attn_en"] = v & 7
         return None
@@ -676,7 +699,7 @@ class Model:
         elif a == K.CSR_FILT:
             self.filt = v
         elif a == K.CSR_HOWN:
-            self.hown = v & 0x3F
+            self.hown = v & 0xFF
         elif a == K.CSR_ATTN_EN:
             self.attn_en = v & 7
         elif a == K.CSR_ROMSEL:
@@ -686,6 +709,8 @@ class Model:
             # the RTL applies it at the end of the cycle it acknowledged: replay calls this
             # before that cycle runs (event time = ack cycle - 1)
             self._la_hw.append((a & 7, v))
+        elif a & 0xE0 == 0x80:
+            self._mt_hw.append((a & 31, v))         # like the LA: lands at the end of the ack cycle - 1
         elif a & 0xFC == 0x50:
             self.lcu._syncset = False
             self.lcu.csr_write(a & 3, v)
