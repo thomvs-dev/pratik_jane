@@ -1,6 +1,7 @@
 # Non-project Vivado build of the ZedBoard image (fpga/README.md).
 #   vivado -mode batch -source fpga/build.tcl            (seed = current time)
 #   SEED=0x1234 vivado -mode batch -source fpga/build.tcl
+#   VADJ=2.5 vivado -mode batch -source fpga/build.tcl   (J18 at 2.5 V; default 1.8 V)
 # Output in fpga/build/: top_zed.bit, stamp.txt, utilization and timing reports.
 # Fails if routing leaves setup slack below 2 ns (10% margin at 48 MHz, plan section 4).
 set here [file dirname [file normalize [info script]]]
@@ -18,13 +19,18 @@ close $f
 
 set part xc7z020clg484-1
 foreach s {tt_um_thomvs_pe.v rst_sync.v host_spi.v pe_core.v pe_sched.v pe_port.v pe_crc.v
-           pe_lcu.v pe_la.v sram_wrap.v} {
+           pe_lcu.v pe_la.v pe_match.v sram_wrap.v} {
     read_verilog $root/src/$s
 }
 read_verilog $here/common/clkgen_zed.v $here/zed/top_zed.v
 read_xdc $here/zed/zed.xdc
 
 synth_design -top top_zed -part $part -include_dirs $root/src
+# BTNC and SW0-2 sit on banks 34/35, powered by VADJ (jumper J18). zed.xdc assumes 1.8 V.
+if {[info exists ::env(VADJ)] && $::env(VADJ) eq "2.5"} {
+    set_property IOSTANDARD LVCMOS25 [get_ports {BTNC SW[*]}]
+    puts "VADJ 2.5 V: BTNC and SW use LVCMOS25"
+}
 opt_design
 place_design
 phys_opt_design
