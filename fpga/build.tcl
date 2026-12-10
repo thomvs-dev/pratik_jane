@@ -18,7 +18,7 @@ close $f
 
 set part xc7z020clg484-1
 foreach s {tt_um_thomvs_pe.v rst_sync.v host_spi.v pe_core.v pe_sched.v pe_port.v pe_crc.v
-           pe_lcu.v pe_la.v sram_wrap.v} {
+           pe_lcu.v pe_la.v pe_match.v sram_wrap.v} {
     read_verilog $root/src/$s
 }
 read_verilog $here/common/clkgen_zed.v $here/zed/top_zed.v
