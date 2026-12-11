@@ -567,10 +567,69 @@ module pe_port (
                 if (rx_push) begin rxf[rx_hd ^ rxn[0]] <= edgets ? time16 : rx_word; rxn_n = rxn_n + 2'd1; end
                 rxn <= rxn_n;
             end
+`ifdef FORMAL
+            // F5 reference queues: a plain shift-register FIFO driven by the same push/pop
+            // events (formal/fv_port.sv). A pop from an empty or a push into a full FIFO
+            // would make the reference count wrap and differ from txn/rxn.
+            if (pctl_v && pctl_act == PCTL_FLUSH) begin
+                r_txn <= 2'd0; r_rxn <= 2'd0;
+            end else begin
+                case ({tx_pop, push_v})
+                    2'b10: begin r_tx0 <= r_tx1; r_txn <= r_txn - 2'd1; end
+                    2'b01: begin
+                        if (r_txn == 2'd0) r_tx0 <= push_d; else r_tx1 <= push_d;
+                        r_txn <= r_txn + 2'd1;
+                    end
+                    2'b11: begin
+                        if (r_txn == 2'd1) r_tx0 <= push_d; else begin r_tx0 <= r_tx1; r_tx1 <= push_d; end
+                    end
+                    default: ;
+                endcase
+                case ({pull_v, rx_push})
+                    2'b10: begin r_rx0 <= r_rx1; r_rxn <= r_rxn - 2'd1; end
+                    2'b01: begin
+                        if (r_rxn == 2'd0) r_rx0 <= rx_in_d; else r_rx1 <= rx_in_d;
+                        r_rxn <= r_rxn + 2'd1;
+                    end
+                    2'b11: begin
+                        if (r_rxn == 2'd1) r_rx0 <= rx_in_d; else begin r_rx0 <= r_rx1; r_rx1 <= rx_in_d; end
+                    end
+                    default: ;
+                endcase
+            end
+`endif
         end
     end
 
     assign pts_o = pts;
+
+`ifdef FORMAL
+    // ---------------- F5: FIFOs against the reference queues; F13 divider ----------------
+    reg [15:0] r_tx0, r_tx1, r_rx0, r_rx1;
+    reg [1:0]  r_txn = 2'd0, r_rxn = 2'd0;
+    wire [15:0] rx_in_d = edgets ? time16 : rx_word;
+    always @(*) if (!rst) begin
+        assert(txn <= 2'd2 && rxn <= 2'd2);
+        assert(txn == r_txn && rxn == r_rxn);                 // count = pushes - pops
+        if (txn != 2'd0) assert(tx_head == r_tx0);            // order and data preserved
+        if (txn == 2'd2) assert(txf[~tx_hd] == r_tx1);
+        if (rxn != 2'd0) assert(pull_d == r_rx0);
+        if (rxn == 2'd2) assert(rxf[~rx_hd] == r_rx1);
+        assert(tx_full == (txn == 2'd2) && rx_empty == (rxn == 2'd0));
+    end
+    // F13 (with the X2 oracle test): the divider phase never falls a period behind, so tick k
+    // of a transfer is in cycle s + ceil(k*P/16) - 1 (docs/ports.md), and the period cannot
+    // change while the divider counts (PDIV/PFRAC writes are ignored while BUSY).
+`ifndef FV_NO_DIV
+    reg [19:0] f_per_q;
+    reg        f_cnt_q = 1'b0;
+    always @(posedge clk) begin f_per_q <= per; f_cnt_q <= counting && !rst; end
+    always @(*) if (!rst && counting) begin
+        assert(acc < per);
+        if (f_cnt_q) assert(per == f_per_q);
+    end
+`endif
+`endif
     wire [15:0] pstat = {1'b0, f_cfgerr, f_tout, f_serr, f_eop, f_over, f_under, f_late, pv, busy, 1'b0, rxn, 1'b0, txn};
 
     always @(*) begin

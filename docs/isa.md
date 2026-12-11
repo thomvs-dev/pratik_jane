@@ -81,8 +81,9 @@ As v3 sections 2 and 4.1 to 4.2. Implementation notes **(new)**:
 - The table is checked continuously; SCHED_STAT shows the first bad entry. RUN is refused for every
   requested thread while the table is invalid, or for a thread that owns no entry and is no ALT
   (SC-15); the refusal is the `run_refused` bit in the thread status.
-- A scheduler CSR write while any thread runs is ignored, answers with an error, and sets
-  SCHED_ERR = RUNNING until the next accepted write (SC-11).
+- A scheduler CSR write while any thread runs, or while a STEP is still pending, is ignored,
+  answers with an error, and sets SCHED_ERR = RUNNING until the next accepted write (SC-11).
+  The table changes only while every thread is halted (Thomas, 2026-12-11).
 - Writing the table restarts the entry index at 0.
 - STEP issues one instruction in the thread's next owned entry (SC-14); background threads cannot step.
 

@@ -1,0 +1,28 @@
+# F8: each CRC update (1..4 bits) equals the 1-bit reference, unit B (32-bit) and A (16-bit).
+# Depth 7 also covers starting from reset values: CFG, POLY, VAL written, then a feed.
+[tasks]
+unit_b
+unit_a
+
+[options]
+mode bmc
+depth 7
+aigsmt none
+
+[engines]
+abc bmc3
+
+[script]
+read -formal pe_crc.v
+read -formal -sv fv_crc.sv
+unit_b: chparam -set W 32 fv_crc
+unit_a: chparam -set W 16 fv_crc
+prep -top fv_crc
+flatten
+techmap
+opt -fast
+setundef -anyseq
+
+[files]
+../src/pe_crc.v
+fv_crc.sv

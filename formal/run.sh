@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Formal and structural checks (verification-plan.md 4.1, 4.6, 4.8). Usage:
-#   formal/run.sh            fast set: every .sby task, the netlist checks
+#   formal/run.sh            every .sby task (core.sby prove takes ~8 min), the netlist checks
 #   formal/run.sh mutation   also the pe_sched mutation run (300 mutants, a few minutes on 4 cores)
-# Tools: Yosys + SymbiYosys from the yowasp-yosys pip package (or a native install) and z3.
+# Tools: Yosys + SymbiYosys from the yowasp-yosys pip package (or a native install), z3, and
+# yosys-abc from a native Yosys (apt install yosys) for the ABC engines.
 set -euo pipefail
 cd "$(dirname "$0")"
 here=$(pwd)
@@ -15,6 +16,16 @@ if command -v yowasp-sby >/dev/null; then
         printf '#!/bin/sh\nexec yowasp-%s "$@"\n' "$t" > ".bin/$t"
         chmod +x ".bin/$t"
     done
+    # ABC comes from a native install (yowasp has none). The Ubuntu 24.04 one (yosys 0.33)
+    # does not know the "pdr -l" option newer sby passes: drop it.
+    if [ -x /usr/bin/yosys-abc ]; then
+        cat > .bin/yosys-abc <<'SH'
+#!/bin/sh
+for a in "$@"; do shift; set -- "$@" "$(printf '%s' "$a" | sed 's/pdr -v -l/pdr -v/')"; done
+exec /usr/bin/yosys-abc "$@"
+SH
+        chmod +x .bin/yosys-abc
+    fi
     export PATH="$here/.bin:$PATH"
     SBY=yowasp-sby
 else
@@ -22,7 +33,7 @@ else
 fi
 
 fail=0
-for f in sched.sby reset.sby; do
+for f in sched.sby reset.sby port.sby crc.sby core.sby; do
     echo "== $f"
     if ! $SBY -f "$f" 2>&1 | tee "${f%.sby}.log" | grep -E "DONE|summary: +(failed|unreached)"; then fail=1; fi
     grep -q "The following tasks failed" "${f%.sby}.log" && fail=1
