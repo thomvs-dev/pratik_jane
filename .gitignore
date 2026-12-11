@@ -20,6 +20,10 @@ formal/*_cover
 formal/*_cex_step
 formal/sched
 formal/reset
+formal/port
+formal/crc
+formal/crc_unit_*
+formal/core
 formal/mutation
 formal/work
 formal/.bin

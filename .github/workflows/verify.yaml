@@ -23,12 +23,12 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Yosys/SymbiYosys (yowasp) and z3
+      - name: Install Yosys/SymbiYosys (yowasp), z3, and ABC (distro yosys)
         run: |
           pip install yowasp-yosys
-          sudo apt-get update && sudo apt-get install -y z3
+          sudo apt-get update && sudo apt-get install -y z3 yosys
 
-      - name: Formal (F2b, F2c, F29, F31) and netlist checks (S4, S5, S6, S10, S11)
+      - name: Formal (F2b, F2c, F29, F31, F5, F8, F13, F21) and netlist checks (S4, S5, S6, S10, S11)
         if: github.event_name == 'push' || !inputs.mutation
         run: formal/run.sh
 

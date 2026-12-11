@@ -794,8 +794,8 @@ module pe_core #(
                         if (h_addr[7:0] == CSR_HOWN) hown <= h_wdata[7:0];
                         if (h_addr[7:0] == CSR_ATTN_EN) attn_en <= h_wdata[4:0];
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
-                            if (any_run) begin
-                                sched_err_run <= 1'b1;               // SC-11
+                            if (any_run || |step_pend) begin     // SC-11: only while every thread is halted
+                                sched_err_run <= 1'b1;               // (a pending STEP counts as live)
                                 h_err <= 1'b1;
                             end else begin
                                 sched_err_run <= 1'b0;
@@ -1051,4 +1051,25 @@ module pe_core #(
     end
 `endif
 
+`ifdef FORMAL
+    // ---------------- core-level properties (formal/core.sby) ----------------
+    reg        f_init = 1'b1;              // first cycle after the harness reset
+    reg [31:0] f_time_q;
+    reg        f_past = 1'b0;
+    always @(posedge clk) begin
+        f_init   <= rst;
+        f_time_q <= time_r;
+        f_past   <= !rst;
+    end
+    always @(*) if (!rst) begin
+        // F21: TIME is 0 in the first cycle after reset and then counts every cycle, wrapping
+        if (f_init) assert(time_r == 32'd0);
+        if (f_past) assert(time_r == f_time_q + 32'd1);
+        // F2c at core level: no thread issues in two consecutive cycles (spacing >= 2), with
+        // the real eligibility (RUN, HALT, STEP, HALT in RD) and real table commits
+        if (if_valid && n_valid) assert(n_thread != if_thread);
+        // SC-11: a table commit only happens while every thread is halted and no STEP is pending
+        if (sched_restart) assert(running == 4'd0 && step_pend == 4'd0);
+    end
+`endif
 endmodule

@@ -51,12 +51,11 @@ module fv_sched (
     always @(*) assume(len_m1 >= 3'd1);
     // Eligibility: borrowing needs "running" (elig_alt), which implies eligible for own entries.
     always @(*) assume((elig_alt & ~elig_own) == 4'd0);
-    // The table is committed (restart) only while all threads are halted (v3 2.3) and no
-    // STEP is pending. pe_core only checks "halted" (any_run): with a STEP still pending, a
-    // commit restarts at entry 0 and the stepping thread can issue in two consecutive cycles
-    // (counterexample: run sched.sby with FV_RESTART_WHILE_STEP defined). Over the SPI host a
-    // STEP is served within LEN <= 8 cycles, long before the next frame can arrive, so this is
-    // unreachable from the pins; see formal/README.md.
+    // The table is committed (restart) only while every thread is halted and no STEP is
+    // pending (v3 2.3, SC-11): pe_core refuses scheduler writes while any_run or step_pend,
+    // so no thread is eligible in a commit cycle (test_core.test_step_then_table_write).
+    // cex_step drops the STEP part and shows why it matters: a commit restarts at entry 0
+    // and a thread still eligible could issue in two consecutive cycles.
 `ifdef FV_RESTART_WHILE_STEP
     always @(*) if (restart) assume(elig_alt == 4'd0);
 `else
