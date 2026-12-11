@@ -2,8 +2,8 @@
 // Vivado uses the real cells). The MMCM stub makes exact 48 and 40 MHz clocks.
 `timescale 1ps/1ps
 module MMCME2_BASE #(
-    parameter real CLKIN1_PERIOD = 10.0, parameter integer DIVCLK_DIVIDE = 1,
-    parameter real CLKFBOUT_MULT_F = 9.6, parameter real CLKOUT0_DIVIDE_F = 20.0,
+    parameter real CLKIN1_PERIOD = 10.0, parameter integer DIVCLK_DIVIDE = 5,
+    parameter real CLKFBOUT_MULT_F = 48.0, parameter real CLKOUT0_DIVIDE_F = 20.0,
     parameter integer CLKOUT1_DIVIDE = 24
 ) (
     input CLKIN1, input CLKFBIN, output CLKFBOUT, output CLKFBOUTB, input RST, input PWRDWN,
@@ -20,6 +20,10 @@ endmodule
 
 module BUFGMUX_CTRL (input I0, input I1, input S, output O);
     assign O = S ? I1 : I0;
+endmodule
+
+module IBUF (input I, output O);
+    assign O = I;
 endmodule
 
 module IOBUF (input I, input T, output O, inout IO);

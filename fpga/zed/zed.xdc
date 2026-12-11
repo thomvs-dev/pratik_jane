@@ -1,13 +1,16 @@
-## ZedBoard (XC7Z020-CLG484-1) pin map for top_zed. Package pins from Digilent's
-## Zedboard-Master.xdc. Pmods JA-JD are on bank 13 (3.3 V). Verify the Pmod pin order of
-## JC/JD (pairs _P/_N) against the ZedBoard schematic before wiring (fpga/README.md).
+## ZedBoard (XC7Z020-CLG484-1) pin map for top_zed. Pmods JA-JD are on bank 13 (3.3 V).
+## Checked (2026-12-10) against the ZedBoard HW User's Guide and Digilent's ZedBoard board file
+## (vivado-boards zedboard/1.3 part0_pins.xml), which names the connector pins: JA3 is Y10 (the
+## 2012 guide's table says Y19, a typo), and JC/JD pin 1 is pair 1 _P (the guide's table lists
+## _N first; the schematic and silkscreen put _P first).
 
 ## 100 MHz PL oscillator
 set_property -dict {PACKAGE_PIN Y9 IOSTANDARD LVCMOS33} [get_ports GCLK]
 create_clock -name gclk -period 10.000 [get_ports GCLK]
 
-## Buttons, switches (banks 34/35 at VADJ; LVCMOS18 assumes the VADJ jumper at 1.8 V,
-## use LVCMOS25 if J18 is set to 2.5 V), LEDs (bank 33, 3.3 V)
+## Buttons (pressed = VADJ, pull-down), switches (VADJ or GND through 10k): banks 34/35 at
+## VADJ. LVCMOS18 assumes J18 at 1.8 V; build with VADJ=2.5 for 2.5 V (build.tcl).
+## LEDs (bank 33, 3.3 V, high = on).
 set_property -dict {PACKAGE_PIN P16 IOSTANDARD LVCMOS18} [get_ports BTNC]
 set_property -dict {PACKAGE_PIN F22 IOSTANDARD LVCMOS18} [get_ports {SW[0]}]
 set_property -dict {PACKAGE_PIN G22 IOSTANDARD LVCMOS18} [get_ports {SW[1]}]
@@ -64,7 +67,7 @@ set_property -dict {PACKAGE_PIN U6 IOSTANDARD LVCMOS33} [get_ports JD_ATTN]
 
 ## External clock (Pico 2 GPOUT): up to 48 MHz. JD1 may not be clock-capable.
 create_clock -name jd_clk -period 20.833 [get_ports JD_CLK]
-set_property CLOCK_DEDICATED_ROUTE FALSE [get_nets -of_objects [get_ports JD_CLK]]
+set_property CLOCK_DEDICATED_ROUTE FALSE [get_nets jd_clk_ibuf]
 
 ## 48 MHz, 40 MHz and the external clock never drive the design at the same time
 set_clock_groups -physically_exclusive \
