@@ -1,6 +1,7 @@
 // clkgen_zed: design clock for the ZedBoard image (fpga/README.md, plan section 4).
-// MMCM from the 100 MHz PL oscillator: VCO 960 MHz (x9.6), CLKOUT0 /20 = 48.000 MHz,
-// CLKOUT1 /24 = 40.000 MHz. sel40 picks 40 MHz, sel_ext picks the external clock (JD1),
+// MMCM from the 100 MHz PL oscillator: /5 = 20 MHz PFD, x48 = 960 MHz VCO, CLKOUT0 /20 = 48.000 MHz,
+// CLKOUT1 /24 = 40.000 MHz. (CLKFBOUT_MULT_F only takes steps of 0.125, so x9.6 is not legal;
+// -1 grade limits: VCO 600-1200 MHz, PFD 10-450 MHz.) sel40 picks 40 MHz, sel_ext picks the external clock (JD1),
 // both through glitch-free BUFGMUX_CTRLs. The design is held in reset while the MMCM is
 // unlocked and for 256 oscillator cycles after any change of the select switches.
 `default_nettype none
@@ -14,7 +15,7 @@ module clkgen_zed (
 );
     wire fb, c48, c40, locked;
     MMCME2_BASE #(
-        .CLKIN1_PERIOD(10.0), .DIVCLK_DIVIDE(1), .CLKFBOUT_MULT_F(9.6),
+        .CLKIN1_PERIOD(10.0), .DIVCLK_DIVIDE(5), .CLKFBOUT_MULT_F(48.0),
         .CLKOUT0_DIVIDE_F(20.0), .CLKOUT1_DIVIDE(24)
     ) u_mmcm (
         .CLKIN1(clk100), .CLKFBIN(fb), .CLKFBOUT(fb), .CLKFBOUTB(), .RST(1'b0), .PWRDWN(1'b0),

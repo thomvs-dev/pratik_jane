@@ -31,8 +31,13 @@ module top_zed #(
     output wire       JD_MISO,
     output wire       JD_ATTN
 );
+    // JD1 is not a clock-capable pin: explicit IBUF so zed.xdc can name the net that needs
+    // CLOCK_DEDICATED_ROUTE FALSE (the IBUF output, not the pad net).
+    wire jd_clk_ibuf;
+    IBUF u_jd_clk (.I(JD_CLK), .O(jd_clk_ibuf));
+
     wire clk, hold;
-    clkgen_zed u_clk (.clk100(GCLK), .ext_clk(JD_CLK), .sel40(SW[0]), .sel_ext(SW[1]),
+    clkgen_zed u_clk (.clk100(GCLK), .ext_clk(jd_clk_ibuf), .sel40(SW[0]), .sel_ext(SW[1]),
                       .clk(clk), .hold(hold));
 
     // reset: button, external pin, clock switching. tt_um's rst_sync releases it on clk.
