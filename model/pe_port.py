@@ -375,7 +375,7 @@ class Port:
             self.warmed, self.wseen = True, False
             self.wpin, self.wfall, self.wts = wcmd["pin"], wcmd["fall"], wcmd["ts"]
             self.wprev = pins_in >> self.wpin & 1
-        if (wcmd and wcmd.get("clr")) or not run:
+        if wcmd and wcmd.get("clr"):
             self.warmed = self.wseen = False
         if wcmd and wcmd.get("tsnow"):
             self.pts = now & M16

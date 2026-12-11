@@ -31,7 +31,7 @@ PSTAT_TIMEOUT = 1 << 13
 # The RTL and model still disarm on HALT ("disarm"), so both tests are expected to fail until
 # pe_port.v and model/pe_port.py implement "keep"; then drop RTL_DISARMS.
 HALT_POLICY = "keep"
-RTL_DISARMS = True
+RTL_DISARMS = False
 
 
 class Stim:

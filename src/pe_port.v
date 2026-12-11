@@ -32,7 +32,7 @@ module pe_port (
     input  wire [3:0]  csr_ra,
 
     // WAIT (from the core's RD stage, docs/ports.md "WAIT")
-    input  wire        run_i,       // this port's thread is running
+    input  wire        run_i,       // this port's thread is running (unused: HALT keeps the WAIT watcher armed)
     input  wire        w_arm,       // arm the edge watcher
     input  wire [3:0]  w_pin,
     input  wire        w_fall,      // 0 rise, 1 fall
@@ -58,7 +58,8 @@ module pe_port (
     output wire        busy_o,
     output wire        pend_v_o,
     output wire        pend_start_o,
-    output wire        start_at_t,  // PSTART source is "at T" or "on match event" (timed START waits)
+    output wire        start_at_t,
+    output wire        late_o,      // sticky LATE (ATTN source)  // PSTART source is "at T" or "on match event" (timed START waits)
 
     // match unit (docs/match.md): the RX word at its word end, and the PSTART event
     output wire        rxw_v,
@@ -248,6 +249,7 @@ module pe_port (
     assign pend_v_o     = pv;
     assign pend_start_o = pv && pkind == 2'd3;
     assign start_at_t   = (pstart[1:0] == 2'd1) || (pstart[1:0] == 2'd2);
+    assign late_o       = f_late;
 
     wire stop_cmd = pctl_v && pctl_act == PCTL_STOP;
     wire fire = pv && (pev ? mt_ev : (plate || time16 == pT)) && !stop_cmd;   // STOP empties the slot first
@@ -548,7 +550,7 @@ module pe_port (
                 warmed <= 1'b1; wseen <= 1'b0; wpin <= w_pin; wfall <= w_fall; wtsr <= w_ts;
                 wprev  <= pins_in[w_pin];
             end
-            if (w_clr || !run_i) begin warmed <= 1'b0; wseen <= 1'b0; end
+            if (w_clr) begin warmed <= 1'b0; wseen <= 1'b0; end
             if (w_tsnow) pts <= time16;
             if (w_to) f_tout <= 1'b1;
 

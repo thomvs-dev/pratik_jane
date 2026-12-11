@@ -344,6 +344,46 @@ async def test_attn(dut):
     assert attn() == 0
 
 
+@cocotb.test()
+async def test_attn_debug(dut):
+    """ATTN sources 3 (a breakpoint hit, cleared by RUN) and 4 (sticky LATE on any port), and
+    the breakpoint register over the SPI host interface."""
+    h = await start(dut)
+    attn = lambda: int(dut.uo_out.value) >> 6 & 1
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_ATTN_EN, 0, 8])
+    await h.xfer([K.HC_WR_THREAD, 0, 10, 0x80, 2])               # breakpoint at PC 2, enabled
+    assert await h.rd_thread(0, 10) == 0x8002
+    await load_and_run(dut, h, """
+    a:  nop
+        nop
+        nop
+        jmp a
+    """)
+    await ClockCycles(dut.clk, 50)
+    assert attn() == 1, "breakpoint hit raises ATTN"
+    assert await h.rd_thread(0, 8) == 2 and await h.rd_thread(0, 11) >> 8 & 1
+    await h.xfer([K.HC_WR_THREAD, 0, 10, 0, 2])                  # disable, RUN clears BPHIT
+    await h.xfer([K.HC_RUN, 1])
+    await ClockCycles(dut.clk, 20)
+    assert attn() == 0
+    await h.xfer([K.HC_HALT, 1])
+    await h.xfer([K.HC_WR_CSR, 0, K.CSR_ATTN_EN, 0, 16])
+    await load_and_run(dut, h, """
+        ldi r1, 0
+        setpt r1
+        setp.t 1
+        ldi r2, 40
+    a:  djnz r2, a
+        clrflags 1
+        halt
+    """)
+    seen = []
+    for _ in range(400):
+        await ClockCycles(dut.clk, 1)
+        seen.append(attn())
+    assert 1 in seen and seen[-1] == 0, "LATE raises ATTN until CLRFLAGS"
+
+
 async def load_and_run(dut, h, src, dmem=None, mask=0x1):
     prog = assemble(src)
     await h.wr_mem(K.HC_WR_IMEM, 0, [prog.get(a, 0) for a in range(max(prog) + 1)])

@@ -104,6 +104,10 @@ class Model:
     _lcu_w: list = field(default_factory=list)
     romsel: bool = True                         # R5: reset value 1 (host-only CSR ROMSEL)
     attn_en: int = 0                            # R5: ATTN sources (the pin itself is not modelled)
+    bp_en: list = field(default_factory=lambda: [0] * 4)        # debug unit (docs/debug.md)
+    bp_pc: list = field(default_factory=lambda: [0] * 4)
+    bp_skip: list = field(default_factory=lambda: [False] * 4)
+    bphit: list = field(default_factory=lambda: [0] * 4)
     la: La = field(default_factory=La)          # R7 logic analyzer (docs/la.md)
     _la_hw: list = field(default_factory=list)  # host LA CSR writes of the current cycle
     mt: Match = field(default_factory=Match)    # P2 match unit (docs/match.md)
@@ -156,6 +160,7 @@ class Model:
         for t in range(4):
             if mask >> t & 1 and err == K.SERR_OK and (self.owns(t) or self.is_alt(t)):
                 self.running[t] = True
+                self.bp_skip[t], self.bphit[t] = True, 0
 
     def halt(self, mask):
         for t in range(4):
@@ -168,6 +173,7 @@ class Model:
         for t in range(4):
             if mask >> t & 1 and not self.running[t] and self.owns(t) and err == K.SERR_OK:
                 self.step_pend[t] = True
+                self.bp_skip[t] = True
 
     def load_table(self, length, borrow_en, entries, restart_cycle):
         self.length, self.borrow_en, self.tab = length, borrow_en, list(entries)
@@ -253,8 +259,12 @@ class Model:
         # ---- RD phase: instruction issued in n-1
         halting = set()
         nxt_ex = None
-        if self.rd_stage:
-            t, slot, borrowed, ipc = self.rd_stage
+        if self.rd_stage and self.rd_stage[4]:            # breakpoint: never executes, thread halts
+            t = self.rd_stage[0]
+            halting.add(t)
+            self.bphit[t] = 1
+        elif self.rd_stage:
+            t, slot, borrowed, ipc, _ = self.rd_stage
             insn = BOOTROM[ipc] if self.romsel and ipc < 32 else self.imem[ipc]
             blocked, why, extra = self.execute_rd(t, insn, ipc, n)
             wait_cmd[t] = extra.pop("wcmd", None)
@@ -322,7 +332,9 @@ class Model:
         self.ex_stage = nxt_ex
         if self.if_stage:
             th, slot, borrowed, _ = self.if_stage
-            self.rd_stage = (th, slot, borrowed, self.pc[th])
+            bp = bool(self.bp_en[th]) and self.pc[th] == self.bp_pc[th] and not self.bp_skip[th]
+            self.bp_skip[th] = False
+            self.rd_stage = (th, slot, borrowed, self.pc[th], bp)
         else:
             self.rd_stage = None
         self.if_stage = nxt_if
@@ -639,7 +651,7 @@ class Model:
             elif a == K.CSR_HOWN:
                 self._glob_w["hown"] = v & 0xFF
             elif a == K.CSR_ATTN_EN:
-                self._glob_w["attn_en"] = v & 7
+                self._glob_w["attn_en"] = v & 0x1F
         return None
 
     # ------------------------------------------------------------ CRC units (docs/crc.md)
@@ -701,7 +713,7 @@ class Model:
         elif a == K.CSR_HOWN:
             self.hown = v & 0xFF
         elif a == K.CSR_ATTN_EN:
-            self.attn_en = v & 7
+            self.attn_en = v & 0x1F
         elif a == K.CSR_ROMSEL:
             if not any(self.running):
                 self.romsel = bool(v & 1)

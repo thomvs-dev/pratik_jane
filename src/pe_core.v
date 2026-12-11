@@ -111,12 +111,17 @@ module pe_core #(
     reg  [7:0]  hown;                          // helper owners: CRC A, CRC B, LCU, match unit (SC-2)
     reg  [3:0]  ownerr;                        // TSTAT[1]: helper access by a non-owner
     reg         romsel;                        // R5: PC 0-31 fetch from the boot ROM (docs/bootrom.md)
-    reg  [2:0]  attn_en;                       // R5: ATTN pin sources
+    reg  [4:0]  attn_en;                       // ATTN pin sources (docs/bootrom.md, docs/debug.md)
+    // debug unit (docs/debug.md): one PC breakpoint per thread
+    reg  [3:0]  bp_en, bp_skip, bphit;
+    reg  [9:0]  bp_pc [0:3];
+    reg         rd_bp;                         // the instruction that would be in RD hit its breakpoint
     wire [15:0] pins_f = (filt & ((pins_in & pf1) | (pins_in & pf2) | (pf1 & pf2))) | (~filt & pins_in);
 
     assign running_o = running;
     wire   la_done;
-    assign attn = |(attn_en & {|(illegal | ownerr), la_done, evf[7]});   // docs/bootrom.md "ATTN"
+    wire [3:0]  p_late;
+    assign attn = |(attn_en & {|p_late, |bphit, |(illegal | ownerr), la_done, evf[7]});   // docs/bootrom.md "ATTN"
 
     // ------------------------------------------------------------------
     // Table validity (v3 2.2), computed from the committed table
@@ -190,7 +195,7 @@ module pe_core #(
     reg  [3:0] halting;
     always @(*) begin
         halting = 4'd0;
-        if (rd_is_halt) halting[rd_thread] = 1'b1;
+        if (rd_is_halt || rd_bp) halting[rd_thread] = 1'b1;
     end
     wire [3:0] elig_own = (running & ~halting) | step_pend;
     wire [3:0] elig_alt = running & ~halting;
@@ -354,6 +359,8 @@ module pe_core #(
     reg [3:0]  fvalid;
 
     wire [9:0] fa = (rd_valid && rd_thread == n_thread) ? rd_npc : pc[n_thread];
+    // debug unit: the fetched instruction is at its thread's breakpoint (RUN/STEP step over it once)
+    wire       if_bp = if_valid && bp_en[if_thread] && !bp_skip[if_thread] && if_pc == bp_pc[if_thread];
     wire       rom_n = romsel && fa[9:5] == 5'd0;          // boot ROM: no IMEM access
     wire       fhit = fvalid[n_thread] && ftag[n_thread] == fa[9:1] && !rom_n;
     wire       f_req = n_valid && !fhit && !rom_n;
@@ -591,7 +598,7 @@ module pe_core #(
             CSR_FILT:       csr_rd = filt;
             CSR_HOWN:       csr_rd = {8'd0, hown};
             CSR_ROMSEL:     csr_rd = {15'd0, romsel};
-            CSR_ATTN_EN:    csr_rd = {13'd0, attn_en};
+            CSR_ATTN_EN:    csr_rd = {11'd0, attn_en};
             default:        csr_rd = (csr_a[7:4] == 4'h2) ? p_csr[csr_t] :
                                      (csr_a[7:4] == 4'h4 && !(csr_ex && !crc_own_ex)) ? crc_rdv[csr_a[3]] :
                                      (csr_a[7:2] == 6'b010100 && !(csr_ex && hown[5:4] != ex_thread)) ? l_rd :
@@ -646,7 +653,7 @@ module pe_core #(
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             if_valid <= 1'b0; rd_valid <= 1'b0; ex_valid <= 1'b0; wb_we <= 1'b0; wb_load <= 1'b0;
-            if_hit <= 1'b0; if_rom <= 1'b0; romsel <= CSR_ROMSEL_RST[0]; attn_en <= 3'd0; if_borrowed <= 1'b0; if_step <= 1'b0; if_thread <= 2'd0; if_slot <= 3'd0; if_pc <= 10'd0;
+            if_hit <= 1'b0; if_rom <= 1'b0; romsel <= CSR_ROMSEL_RST[0]; attn_en <= 5'd0; bp_en <= 4'd0; bp_skip <= 4'd0; bphit <= 4'd0; rd_bp <= 1'b0; if_borrowed <= 1'b0; if_step <= 1'b0; if_thread <= 2'd0; if_slot <= 3'd0; if_pc <= 10'd0;
             rd_thread <= 2'd0; rd_slot <= 3'd0; rd_ra <= 3'd0; rd_rb <= 3'd0; rd_pc <= 10'd0; rd_insn <= 16'd0;
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
@@ -662,7 +669,7 @@ module pe_core #(
             h_ack <= 1'b0; h_err <= 1'b0; h_rdata <= 16'd0; h_wait <= 9'd0;
             h_rdpend_i <= 1'b0; h_rdpend_d <= 1'b0; h_rdhalf <= 1'b0;
             for (i = 0; i < 4; i = i + 1) begin
-                pc[i] <= 10'd0; blk_reason[i] <= 3'd0; mbox[i] <= 16'd0; fbuf[i] <= 32'd0; ftag[i] <= 9'd0;
+                pc[i] <= 10'd0; bp_pc[i] <= 10'd0; blk_reason[i] <= 3'd0; mbox[i] <= 16'd0; fbuf[i] <= 32'd0; ftag[i] <= 9'd0;
             end
             for (i = 0; i < 32; i = i + 1) rf[i] <= 16'd0;
         end else begin
@@ -685,7 +692,10 @@ module pe_core #(
             end
 
             // ---------------- IF -> RD ----------------
-            rd_valid    <= if_valid;
+            // breakpoint: the instruction never enters RD; the thread halts with PC at it
+            rd_valid    <= if_valid && !if_bp;
+            rd_bp       <= if_bp;
+            if (if_valid) bp_skip[if_thread] <= 1'b0;
             rd_thread   <= if_thread;
             rd_slot     <= if_slot;
             rd_borrowed <= if_borrowed;
@@ -702,6 +712,10 @@ module pe_core #(
                 blk_reason[rd_thread] <= blk_why;
                 if (ill_rd) illegal[rd_thread] <= 1'b1;
                 if (rd_is_halt) running[rd_thread] <= 1'b0;
+            end
+            if (rd_bp) begin
+                running[rd_thread] <= 1'b0;
+                bphit[rd_thread]   <= 1'b1;
             end
             if (send_go) begin
                 mbox[st_rd]  <= va;
@@ -728,7 +742,7 @@ module pe_core #(
             if (ex_valid && op_ex == OP_CSR && ex_insn[11] && ex_insn[7:0] == CSR_TSTAT && ex_a[1])
                 ownerr[ex_thread] <= 1'b0;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_HOWN) hown <= ex_a[7:0];
-            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ATTN_EN) attn_en <= ex_a[2:0];
+            if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ATTN_EN) attn_en <= ex_a[4:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_LO) pinown[15:0]  <= ex_a;
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_PINOWN_HI) pinown[27:16] <= ex_a[11:0];
             if (csr_ex && ex_insn[11] && ex_insn[7:0] == CSR_ODEN) oden <= ex_a[7:0];
@@ -778,7 +792,7 @@ module pe_core #(
                         if (h_addr[7:0] == CSR_ODEN) oden <= h_wdata[7:0];
                         if (h_addr[7:0] == CSR_FILT) filt <= h_wdata;
                         if (h_addr[7:0] == CSR_HOWN) hown <= h_wdata[7:0];
-                        if (h_addr[7:0] == CSR_ATTN_EN) attn_en <= h_wdata[2:0];
+                        if (h_addr[7:0] == CSR_ATTN_EN) attn_en <= h_wdata[4:0];
                         if (h_addr[7:0] >= CSR_SCHED_CTRL && h_addr[7:0] <= CSR_SCHED_TAB3) begin
                             if (any_run) begin
                                 sched_err_run <= 1'b1;               // SC-11
@@ -807,6 +821,7 @@ module pe_core #(
                         for (i = 0; i < 4; i = i + 1) if (h_wdata[i]) begin
                             if (table_ok && (owns[i] || is_alt[i])) begin
                                 running[i] <= 1'b1; run_refused[i] <= 1'b0;
+                                bp_skip[i] <= 1'b1; bphit[i] <= 1'b0;    // RUN steps over a breakpoint at PC
                             end else begin
                                 run_refused[i] <= 1'b1;            // NOSLOT / SCHEDBAD (SC-15)
                             end
@@ -818,7 +833,9 @@ module pe_core #(
                     end
                     D_STEP: begin
                         h_ack <= 1'b1;
-                        for (i = 0; i < 4; i = i + 1) if (h_wdata[i] && !running[i] && owns[i] && table_ok) step_pend[i] <= 1'b1;
+                        for (i = 0; i < 4; i = i + 1) if (h_wdata[i] && !running[i] && owns[i] && table_ok) begin
+                            step_pend[i] <= 1'b1; bp_skip[i] <= 1'b1;
+                        end
                     end
                     D_REG_RD: begin
                         if (h_addr[3]) begin
@@ -826,9 +843,10 @@ module pe_core #(
                             case (h_addr[2:0])
                                 3'd0:    h_rdata <= {6'd0, pc[h_thread]};
                                 3'd1:    h_rdata <= {14'd0, fc[h_thread], fz[h_thread]};
-                                3'd3:    h_rdata <= {8'd0, blk_reason[h_thread], illegal[h_thread], blocked[h_thread],
+                                3'd2:    h_rdata <= {bp_en[h_thread], 5'd0, bp_pc[h_thread]};
+                                3'd3:    h_rdata <= {7'd0, bphit[h_thread], blk_reason[h_thread], illegal[h_thread], blocked[h_thread],
                                                      step_pend[h_thread], run_refused[h_thread], running[h_thread]};
-                                default: h_rdata <= 16'd0;          // 2: breakpoint (debug unit, R4)
+                                default: h_rdata <= 16'd0;
                             endcase
                         end else if (h_regrd) begin
                             h_ack <= 1'b1; h_rdata <= vb; h_wait <= 9'd0;
@@ -842,6 +860,7 @@ module pe_core #(
                             case (h_addr[2:0])
                                 3'd0: pc[h_thread] <= h_wdata[9:0];
                                 3'd1: begin fz[h_thread] <= h_wdata[0]; fc[h_thread] <= h_wdata[1]; end
+                                3'd2: begin bp_en[h_thread] <= h_wdata[15]; bp_pc[h_thread] <= h_wdata[9:0]; end
                                 default: ;
                             endcase
                         end else if (!wb_we) begin
@@ -851,7 +870,7 @@ module pe_core #(
                     end
                     D_STATUS: begin
                         h_ack <= 1'b1;
-                        h_rdata <= h_addr[0] ? {4'd0, run_refused, illegal, 2'd0, sched_err_run ? SERR_RUNNING : tv_err}
+                        h_rdata <= h_addr[0] ? {bphit, run_refused, illegal, 2'd0, sched_err_run ? SERR_RUNNING : tv_err}
                                              : {step_pend, blocked, 4'd0, running};
                     end
                     D_MBOX_WR: if (!mb_busy) begin
@@ -916,7 +935,7 @@ module pe_core #(
             .pull_d(p_pull[gp]), .inwin(p_inwin[gp]), .pts_o(p_pts[gp]), .csr_rd(p_csr[gp]),
             .tx_full(p_txfull[gp]), .rx_empty(p_rxempty[gp]), .busy_o(p_busy[gp]),
             .pend_v_o(p_pend[gp]), .pend_start_o(p_pstart[gp]), .start_at_t(p_start_t[gp]),
-            .rxw_v(mt_rxv[gp]), .rxw_d(mt_rxd[16*gp +: 16]), .mt_ev(mt_pst[gp]),
+            .late_o(p_late[gp]), .rxw_v(mt_rxv[gp]), .rxw_d(mt_rxd[16*gp +: 16]), .mt_ev(mt_pst[gp]),
             .pin_val(p_oval[gp]), .pin_oe(p_ooe[gp]),
             .run_i(running[gp]), .w_arm(wt_arm && rd_thread == gp), .w_pin(rd_insn[3:0]),
             .w_fall(rd_insn[10]), .w_ts(rd_insn[8]), .w_clr(wt_clr && rd_thread == gp),

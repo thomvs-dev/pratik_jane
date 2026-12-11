@@ -218,6 +218,9 @@ def replay(model, events, end, st=None):
                 model.halt(arg)
             elif kind == "step":
                 model.step_req(arg)
+            elif kind == "bp":                 # breakpoint register write (thread halted)
+                th, v = arg
+                model.bp_en[th], model.bp_pc[th] = v >> 15 & 1, v & 0x3FF
             elif kind == "csrt":               # host CSR write acknowledged in cycle t + 1
                 model.host_csr_write(*arg)
             elif kind == "table":
@@ -840,3 +843,70 @@ async def test_borrowing(dut):
             if r[1] in last:
                 assert r[0] - last[r[1]] >= 2, f"spacing violation {r}"
             last[r[1]] = r[0]
+
+
+@cocotb.test()
+async def test_breakpoints(dut):
+    """T-CORE-18 / T-HOST-05: one PC breakpoint per thread halts it before the instruction runs;
+    RUN and STEP step over it once; BPHIT status; disabling it; the other thread's issue cycles
+    never change. Lockstep with the model throughout."""
+    src0 = """
+        ldi r1, 0
+        ldi r2, 0
+    top: addi r1, r1, 1
+        st r1, [r0+0]
+        addi r2, r2, 2
+        st r2, [r0+1]
+        jmp top
+    """
+    X = 4                                      # addi r2: the breakpoint
+    b = Bench(dut)
+    await b.start()
+    imem = [0] * 1024
+    for t, src in enumerate([src0, "x: addi r3, r3, 1\njmp x"]):
+        for a, w in assemble(src, base=t * 256).items():
+            imem[a] = w
+    model = Model(romsel=False)
+    model.imem, model.idx0 = list(imem), 1
+    await b.load(imem, [0] * 1024, [[0] * 8 for _ in range(4)])
+    for t in range(2):
+        await b.op(D_REG_WR, thread=t, addr=8, wdata=t * 256)
+        model.pc[t] = t * 256
+
+    async def set_bp(t, v):
+        _, err, when = await b.op(D_REG_WR, thread=t, addr=10, wdata=v)
+        assert not err
+        b.events.append((when, "bp", (t, v)))
+        assert (await b.op(D_REG_RD, thread=t, addr=10))[0] == v
+
+    async def t0_state():
+        await b.wait(60)
+        pc = (await b.op(D_REG_RD, thread=0, addr=8))[0]
+        stat = (await b.op(D_REG_RD, thread=0, addr=11))[0]
+        r1 = (await b.op(D_REG_RD, thread=0, addr=1))[0]
+        r2 = (await b.op(D_REG_RD, thread=0, addr=2))[0]
+        return pc, stat & 1, stat >> 8 & 1, r1, r2
+
+    await set_bp(0, 0x8000 | X)
+    await b.run(0b11)
+    assert await t0_state() == (X, 0, 1, 1, 0), "halted before the breakpoint instruction"
+    await b.run(0b01)                           # steps over X once, stops at X again
+    assert await t0_state() == (X, 0, 1, 2, 2)
+    await b.step(0b01)                          # STEP runs X even though it is the breakpoint
+    assert await t0_state() == (X + 1, 0, 1, 2, 4)
+    await b.step(0b01)
+    assert await t0_state() == (X + 2, 0, 1, 2, 4)
+    await b.run(0b01)
+    assert await t0_state() == (X, 0, 1, 3, 4), "runs to the breakpoint again"
+    await set_bp(0, X)                          # disabled
+    await b.run(0b01)
+    pc, run, hit, r1, r2 = await t0_state()
+    assert run == 1 and hit == 0 and r1 > 5
+    await b.halt(0xF)
+    await b.wait(8)
+    st = await b.readback()
+    replay(model, b.events, await b.now(), st)
+    compare(model, st, b.trace, dut._log)
+    cyc = [r[0] for r in b.trace if r[1] == 1]
+    assert all(y - x == 4 for x, y in zip(cyc, cyc[1:])), "T1 issue cycles changed"
+    assert model.bphit[0] == 0 and not any(r[2] == X and r[4] for r in b.trace if r[1] == 0)

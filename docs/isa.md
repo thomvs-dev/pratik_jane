@@ -70,7 +70,7 @@ change them here first, then in the RTL and the model.
 | 0x60 to 0x67 | LA_CFG, LA_MASK, LA_BASE, LA_POST, LA_CTRL, LA_PTR, LA_TIDX, LA_TTIME | [la.md](la.md); any thread and the host |
 | 0x80 to 0x93 | MT_VAL0..3, MT_MASK0..3, MT_CFG0..3, MT_HIT, MT_SEQ, MT_SEQTO, MT_LKBASE, MT_LKCFG, MT_LKACT, MT_LKSTAT | [match.md](match.md); owner (HOWN[7:6]) and the host |
 | 0x75 | ROMSEL | [0] boot ROM at PC 0-31, reset 1; host-only write while all threads halted ([bootrom.md](bootrom.md)) |
-| 0x76 | ATTN_EN | ATTN pin sources: [0] EVF7, [1] LA done, [2] ILLEGAL/OWNERR ([bootrom.md](bootrom.md)) |
+| 0x76 | ATTN_EN | ATTN pin sources: [0] EVF7, [1] LA done, [2] ILLEGAL/OWNERR, [3] breakpoint hit, [4] LATE ([bootrom.md](bootrom.md), [debug.md](debug.md)) |
 | 0x70 to 0x74 | PINOWN_LO/HI, ODEN, FILT, HOWN | global pin and helper ownership (HOWN [7:6] = match unit) |
 | other | | read 0, writes ignored |
 
@@ -91,4 +91,5 @@ As v3 sections 2 and 4.1 to 4.2. Implementation notes **(new)**:
 Host memory access uses only cycles the owner leaves free and gives up after 256 cycles with an
 error (SC-9). Register reads use an RD-stage bubble. Register and PC writes are refused while the
 thread runs. Host mailbox access waits for a cycle with no SEND/RECV in flight. Mailbox read clears
-the full bit and returns an error flag when the mailbox was empty.
+the full bit and returns an error flag when the mailbox was empty. Thread register index 10 is
+the PC breakpoint and index 11 bit 8 is BPHIT ([debug.md](debug.md)).
