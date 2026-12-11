@@ -1,0 +1,47 @@
+name: verify
+# Formal properties, structural netlist checks (verification-plan.md 4.1, 4.6) on every push;
+# the pe_sched mutation run (4.8) weekly and on demand.
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      mutation:
+        description: "Also run the pe_sched mutation run"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "30 20 * * 0"     # Sunday 20:30 UTC (Monday 02:00 IST)
+jobs:
+  formal:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Setup python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Yosys/SymbiYosys (yowasp) and z3
+        run: |
+          pip install yowasp-yosys
+          sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Formal (F2b, F2c, F29, F31) and netlist checks (S4, S5, S6, S10, S11)
+        if: github.event_name == 'push' || !inputs.mutation
+        run: formal/run.sh
+
+      - name: Formal, netlist checks and pe_sched mutation run
+        if: github.event_name == 'schedule' || inputs.mutation
+        run: formal/run.sh mutation
+
+      - name: Upload counterexamples and reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: formal
+          path: |
+            formal/*.log
+            formal/*/engine_*/*.vcd
+            formal/mutation/report.txt
