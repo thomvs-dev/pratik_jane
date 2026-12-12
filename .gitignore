@@ -16,6 +16,9 @@ synth/out
 __pycache__/
 formal/*_bmc
 formal/*_prove
+formal/*_prove_*
+formal/sched_ni
+formal/spi
 formal/*_cover
 formal/*_cex_step
 formal/sched

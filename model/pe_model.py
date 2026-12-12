@@ -492,6 +492,7 @@ class Model:
             if act in (K.PCTL_START_TX, K.PCTL_START_RX, K.PCTL_START_TXRX):
                 st = self.ports[t].status()
                 timed = imm >> 5 & 1 and st["start_at_t"]
+                extra["ptimed"] = bool(timed)          # EX uses RD's choice (F20)
                 if st["busy"] or st["pend_start"] or (timed and st["pend"]):
                     self.pc[t] = pc
                     return True, K.BLK_PORT, extra
@@ -635,7 +636,7 @@ class Model:
             val = r[insn & 7] if pk == K.PINS_OUTP else insn & 0xFF
             return dict(kind="pins", pk=pk, timed=bool(insn >> 9 & 1), val=val)
         elif op == K.OP_PCTL:
-            return dict(kind="pctl", act=insn >> 8 & 15, imm=insn & 0xFF)
+            return dict(kind="pctl", act=insn >> 8 & 15, imm=insn & 0xFF, timed=ex.get("ptimed", False))
         elif op == K.OP_CSR and insn >> 11 & 1:
             a, v = insn & 0xFF, r[insn >> 8 & 7]
             if a >> 4 == 2:

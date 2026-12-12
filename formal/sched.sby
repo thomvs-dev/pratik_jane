@@ -1,9 +1,11 @@
 # F2b, F2c, F29 on pe_sched over a symbolic valid table. bmc: fast set; prove: nightly; cover: vacuity.
+# ni: F12 at the scheduler, self-composition (fv_sched_ni.sv).
 [tasks]
-bmc
-prove
-cover
-cex_step
+bmc base
+prove base
+cover base
+cex_step base
+ni
 
 [options]
 bmc: mode bmc
@@ -15,6 +17,8 @@ cover: depth 24
 cex_step: mode bmc
 cex_step: depth 8
 cex_step: expect fail
+ni: mode prove
+ni: depth 12
 
 [engines]
 smtbmc z3
@@ -23,9 +27,12 @@ smtbmc z3
 read -formal pe_sched.v
 cover: read -define COVER
 cex_step: read -define FV_RESTART_WHILE_STEP
-read -formal -sv fv_sched.sv
-prep -top fv_sched
+base: read -formal -sv fv_sched.sv
+base: prep -top fv_sched
+ni: read -formal -sv fv_sched_ni.sv
+ni: prep -top fv_sched_ni
 
 [files]
 ../src/pe_sched.v
 fv_sched.sv
+fv_sched_ni.sv

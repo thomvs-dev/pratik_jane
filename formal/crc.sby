@@ -1,4 +1,7 @@
-# F8: each CRC update (1..4 bits) equals the 1-bit reference, unit B (32-bit) and A (16-bit).
+# F8: each CRC update (1..4 bits) and each whole CRC instruction (1..16 bits) equals the 1-bit
+# reference, unit B (32-bit) and A (16-bit).
+# Both checks are complete at this depth: the per-update check is combinational in the state,
+# the end-to-end ghost lives 4 cycles, and the start state is unconstrained (no reset).
 # Depth 7 also covers starting from reset values: CFG, POLY, VAL written, then a feed.
 [tasks]
 unit_b
@@ -6,7 +9,7 @@ unit_a
 
 [options]
 mode bmc
-depth 7
+depth 6
 aigsmt none
 
 [engines]

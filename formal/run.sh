@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Formal and structural checks (verification-plan.md 4.1, 4.6, 4.8). Usage:
-#   formal/run.sh            every .sby task (core.sby prove takes ~8 min), the netlist checks
+#   formal/run.sh            every .sby task (the core.sby proofs take 10-25 min each), the netlist checks
 #   formal/run.sh mutation   also the pe_sched mutation run (300 mutants, a few minutes on 4 cores)
 # Tools: Yosys + SymbiYosys from the yowasp-yosys pip package (or a native install), z3, and
 # yosys-abc from a native Yosys (apt install yosys) for the ABC engines.
@@ -33,7 +33,7 @@ else
 fi
 
 fail=0
-for f in sched.sby reset.sby port.sby crc.sby core.sby; do
+for f in sched.sby reset.sby port.sby crc.sby spi.sby core.sby; do
     echo "== $f"
     if ! $SBY -f "$f" 2>&1 | tee "${f%.sby}.log" | grep -E "DONE|summary: +(failed|unreached)"; then fail=1; fi
     grep -q "The following tasks failed" "${f%.sby}.log" && fail=1

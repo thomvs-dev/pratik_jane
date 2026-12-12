@@ -1,0 +1,28 @@
+# F6 SPI loader: host_spi against a reference decoder on the raw pins (formal/fv_spi.sv).
+# A full write frame is hundreds of cycles at SCK <= clk/8, deeper than bmc reaches, so the
+# result is the unbounded proof (abc pdr). Non-vacuity: injected decoder bugs fail it (see
+# formal/README.md).
+[tasks]
+prove
+
+[options]
+aigsmt none
+mode prove
+
+[engines]
+abc pdr
+
+[script]
+read -formal -I. host_spi.v
+read -formal -sv -I. fv_spi.sv
+prep -top fv_spi
+flatten
+memory_map
+techmap
+opt -fast
+setundef -anyseq
+
+[files]
+../src/host_spi.v
+../src/pe_isa.vh
+fv_spi.sv

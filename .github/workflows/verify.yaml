@@ -28,7 +28,7 @@ jobs:
           pip install yowasp-yosys
           sudo apt-get update && sudo apt-get install -y z3 yosys
 
-      - name: Formal (F2b, F2c, F29, F31, F5, F8, F13, F21) and netlist checks (S4, S5, S6, S10, S11)
+      - name: Formal (F1, F2b, F2c, F4, F5, F6, F7, F8, F12, F13, F14, F20, F21, F29, F31) and netlist checks (S4, S5, S6, S10, S11)
         if: github.event_name == 'push' || !inputs.mutation
         run: formal/run.sh
 

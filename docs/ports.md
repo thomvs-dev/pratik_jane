@@ -38,6 +38,9 @@ the input filters (sections at the end). Mode 5-7 behave as GPIO.
 - PSTART[1:0] = 0 (immediate) and 3 (reserved) make a START with imm[5]=1 behave as an
   immediate START. An LCU-event source is not built: turnaround uses PTS + a timed START
   (docs/lcu.md). **(new)**
+- PSTART is read once, when the START is in RD (where the pending-slot block is decided). A
+  PSTART write that lands between that START's RD and EX does not change how it runs, so it
+  can never overwrite a pending timed op (F20; Thomas, 2026-12-12).
 
 ## GPIO
 

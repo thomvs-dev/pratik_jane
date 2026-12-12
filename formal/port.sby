@@ -8,8 +8,9 @@
 bmc
 prove
 
-# prove covers F5 only: with the 20-bit divider phase in the cone, abc pdr did not converge in
-# 15 minutes, so F13 is checked by bmc (depth 30) plus the X2 oracle test over all fractions.
+# prove covers F5, F1 and F7: with the 20-bit divider phase in the cone abc pdr does not
+# converge (also not on the divider alone, 40 minutes, Dec 12), so F13 is checked by bmc
+# (depth 30) plus the X2 oracle test over all fractions.
 
 [options]
 aigsmt none

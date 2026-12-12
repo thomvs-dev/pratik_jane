@@ -247,4 +247,112 @@ module host_spi (
             h_req <= 1'b1; h_cmd <= c; h_thread <= t; h_addr <= a; h_wdata <= d;
         end
     endtask
+
+`ifdef FORMAL
+    // ---------------- F6 (formal/spi.sby, harness formal/fv_spi.sv) ----------------
+    reg       p_sck = 1'b0, p_cs = 1'b1, p_mosi = 1'b0, f_qreq = 1'b0, f_qack = 1'b0;
+    reg [2:0] f_gap = 3'd0, f_up = 3'd0;     // f_up: cycles since reset (saturates)
+    wire      f_chg = (sck_in != p_sck) || (cs_n_in != p_cs) || (mosi_in != p_mosi);
+    always @(posedge clk) begin
+        p_sck <= sck_in; p_cs <= cs_n_in; p_mosi <= mosi_in;
+        f_gap <= f_chg ? 3'd0 : (f_gap == 3'd7 ? f_gap : f_gap + 3'd1);
+        f_qreq <= h_req; f_qack <= h_ack;
+        f_up <= rst ? 3'd0 : (f_up == 3'd7 ? f_up : f_up + 3'd1);
+    end
+    // reference decoder on the raw pins
+    reg  [2:0]  r_bit = 3'd0;
+    reg  [7:0]  r_sr = 8'd0;
+    reg  [4:0]  r_idx = 5'd0;
+    reg  [7:0]  r_cmd = 8'd0, r_a1, r_dhi;
+    reg  [9:0]  r_addr;
+    reg         e_v = 1'b0;
+    reg  [3:0]  e_cmd;
+    reg  [1:0]  e_thr;
+    reg  [9:0]  e_addr;
+    reg  [15:0] e_data;
+    reg  [3:0]  e_age;
+    wire        rise = sck_in && !p_sck && !cs_n_in;
+    wire [7:0]  b    = {r_sr[6:0], mosi_in};
+    wire        byte_done = rise && r_bit == 3'd7;
+    wire [7:0]  c    = (r_idx == 5'd0) ? b : r_cmd;
+
+    // the loader's new bus requests (a request or the next one in a sequence after an ack)
+    wire n_op   = h_req && (!f_qreq || f_qack);
+    wire n_wr   = n_op && (h_cmd == D_IMEM_WR || h_cmd == D_DMEM_WR || h_cmd == D_CSR_WR || h_cmd == D_REG_WR);
+    wire n_chk  = n_wr && !(r_cmd == HC_SCHED_LOAD && h_cmd == D_CSR_WR);
+
+    reg        x_v;                          // write predicted by this byte
+    reg [3:0]  x_cmd;
+    reg [1:0]  x_thr;
+    reg [9:0]  x_addr;
+    reg [15:0] x_data;
+    always @(*) begin
+        x_v = 1'b0; x_cmd = 4'd0; x_thr = 2'd0; x_addr = 10'd0; x_data = {r_dhi, b};
+        if (byte_done) case (c)
+            HC_WR_IMEM, HC_WR_DMEM: if (r_idx >= 5'd4 && !r_idx[0]) begin
+                x_v = 1'b1; x_cmd = (c == HC_WR_IMEM) ? D_IMEM_WR : D_DMEM_WR; x_addr = r_addr;
+            end
+            HC_WR_CSR, HC_WR_THREAD: if (r_idx == 5'd4) begin
+                x_v = 1'b1; x_cmd = (c == HC_WR_CSR) ? D_CSR_WR : D_REG_WR;
+                x_thr = r_a1[1:0]; x_addr = {2'd0, r_addr[7:0]};
+            end
+            HC_SET_PC: if (r_idx == 5'd3) begin
+                x_v = 1'b1; x_cmd = D_REG_WR; x_thr = r_a1[1:0]; x_addr = 10'd8;
+            end
+            default: ;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (rst || cs_n_in) begin
+            r_bit <= 3'd0; r_idx <= 5'd0;
+        end else if (rise) begin
+            r_sr  <= b;
+            r_bit <= r_bit + 3'd1;
+            if (byte_done) begin
+                r_idx <= (r_idx == 5'd31) ? 5'd30 : r_idx + 5'd1;
+                if (r_idx == 5'd0) r_cmd <= b;
+                if (r_idx == 5'd1) begin r_a1 <= b; r_addr[9:8] <= b[1:0]; end
+                if (r_idx == 5'd2) r_addr[7:0] <= b;
+                if (c == HC_WR_IMEM || c == HC_WR_DMEM) begin
+                    if (r_idx >= 5'd3 && r_idx[0]) r_dhi <= b;
+                    if (r_idx >= 5'd4 && !r_idx[0]) r_addr <= r_addr + 10'd1;
+                end else if (r_idx == 5'd3 || (c == HC_SET_PC && r_idx == 5'd2)) r_dhi <= b;
+            end
+        end
+        if (rst) e_v <= 1'b0;
+        else begin
+            if (n_chk) e_v <= 1'b0;
+            e_age <= e_age + 4'd1;
+            if (x_v) begin
+                e_v <= 1'b1; e_age <= 4'd0;
+                e_cmd <= x_cmd; e_thr <= x_thr; e_addr <= x_addr; e_data <= x_data;
+            end
+        end
+    end
+
+    always @(*) if (!rst) begin
+        if (n_chk) begin
+            assert(e_v);
+            assert(h_cmd == e_cmd && h_addr == e_addr && h_wdata == e_data);
+            if (h_cmd == D_CSR_WR || h_cmd == D_REG_WR) assert(h_thread == e_thr);
+        end
+        if (e_v) assert(e_age < 4'd10);       // requested within 10 cycles of the last edge
+        if (x_v) assert(!e_v);                 // (bytes are far apart: the previous one is out)
+    end
+
+    // induction helpers: once the pins have been quiet for 3 cycles the loader has caught up
+    // with the reference (synchronisers settled, bit and byte state equal)
+    always @(*) if (!rst && f_gap >= 3'd3 && !f_chg && f_up >= 3'd4) begin
+        assert(sck_s == {3{sck_in}} && cs_s == {3{cs_n_in}} && mosi_s == {2{mosi_in}});
+        assert(bitc == r_bit && idx == r_idx && rx_sr == r_sr && cmd == r_cmd && !rx_stb);
+        if (r_idx >= 5'd2) assert(arg1 == r_a1);
+        if (r_cmd == HC_WR_IMEM || r_cmd == HC_WR_DMEM) begin
+            if (r_idx >= 5'd3) assert(maddr == r_addr);
+            if (r_idx >= 5'd4 && !r_idx[0]) assert(dhi == r_dhi);
+        end else if (r_idx >= 5'd3) assert(arg2 == r_addr[7:0]);
+    end
+    // a predicted write is requested in the 4th cycle after the edge, so it is gone by the 5th
+    always @(*) if (!rst && f_gap >= 3'd5) assert(!e_v);
+`endif
 endmodule

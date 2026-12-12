@@ -181,6 +181,7 @@ module pe_core #(
     reg [15:0] ex_a, ex_b, ex_mb;
     reg        mfull_at_rd_ex;           // RECV/SEND: mailbox state seen in RD
     reg        ex_pok;                   // PUSH/PULL: FIFO ready in RD (NB failure otherwise)
+    reg        ex_ptimed;                // PCTL START: timed as decided in RD (blocking was decided on it)
     // WB
     reg        wb_we, wb_load, wb_half;
     reg [1:0]  wb_thread;
@@ -657,7 +658,7 @@ module pe_core #(
             rd_thread <= 2'd0; rd_slot <= 3'd0; rd_ra <= 3'd0; rd_rb <= 3'd0; rd_pc <= 10'd0; rd_insn <= 16'd0;
             rd_borrowed <= 1'b0; rd_cycle <= 32'd0;
             ex_thread <= 2'd0; ex_pc <= 10'd0; ex_insn <= 16'd0; ex_a <= 16'd0; ex_b <= 16'd0; ex_mb <= 16'd0;
-            mfull_at_rd_ex <= 1'b0; ex_pok <= 1'b0; pinown <= 28'd0;
+            mfull_at_rd_ex <= 1'b0; ex_pok <= 1'b0; ex_ptimed <= 1'b0; pinown <= 28'd0;
             oden <= 8'd0; filt <= 16'd0; pf1 <= 16'd0; pf2 <= 16'd0; hown <= 8'd0; ownerr <= 4'd0;
             wb_thread <= 2'd0; wb_rd <= 3'd0; wb_res <= 16'd0; wb_half <= 1'b0;
             running <= 4'd0; step_pend <= 4'd0; blocked <= 4'd0; illegal <= 4'd0; run_refused <= 4'd0;
@@ -732,6 +733,7 @@ module pe_core #(
             ex_mb     <= mbox[rd_thread];
             mfull_at_rd_ex <= (op_rd == OP_SYS && sub_rd == SYS_SEND) ? mfull[st_rd] : mfull[rd_thread];
             ex_pok    <= port_ok;
+            ex_ptimed <= pctl_timed_rd;
 
             // ---------------- EX ----------------
             if (wz) fz[ex_thread] <= nz;
@@ -928,7 +930,7 @@ module pe_core #(
             .pins_v(me && op_ex == OP_PINS && ex_insn[11:10] != PINS_INP),
             .pins_kind(ex_insn[11:10]), .pins_t(ex_insn[9]),
             .pins_d(ex_insn[11:10] == PINS_OUTP ? ex_a : {8'd0, ex_insn[7:0]}),
-            .pctl_v(me && op_ex == OP_PCTL), .pctl_act(ex_insn[11:8]), .pctl_imm(ex_insn[7:0]),
+            .pctl_v(me && op_ex == OP_PCTL), .pctl_act(ex_insn[11:8]), .pctl_imm(ex_insn[7:0]), .pctl_t(ex_ptimed),
             .setpt_v(me && ex_sys && sub_ex == SYS_SETPT), .setpt_d(ex_a),
             .csr_we(t_csr || h_pcw), .csr_wa(t_csr ? ex_insn[3:0] : h_addr[3:0]),
             .csr_wd(t_csr ? ex_a : h_wdata), .csr_ra(csr_a[3:0]),
@@ -1071,5 +1073,84 @@ module pe_core #(
         // SC-11: a table commit only happens while every thread is halted and no STEP is pending
         if (sched_restart) assert(running == 4'd0 && step_pend == 4'd0);
     end
+
+`ifndef FV_NO_F4
+    // ---------------- F4: WAITT exactness ----------------
+    // A WAITT in RD passes iff TIME - T >= 0 (signed, so it works across the wrap). While it
+    // blocks, the thread's PC stays on it, its next RD is the same WAITT, and nothing of the
+    // thread reaches EX; so it resumes in the first issue slot whose RD cycle meets T. (Which
+    // slots a thread gets is F2/F29 for every legal table; the core harness writes the table
+    // freely.) A host register or PC write ends the wait.
+    wire       f_waitt = rd_valid && op_rd == OP_SYS && sub_rd == SYS_WAITT;
+    wire [15:0] f_wd   = time_r[15:0] - va;
+    reg  [3:0] w_v = 4'd0;
+    reg  [9:0] w_pc [0:3];
+    integer fw;
+    always @(posedge clk) begin
+        for (fw = 0; fw < 4; fw = fw + 1) begin
+            if (rst || (h_req && h_cmd == D_REG_WR && h_thread == fw)) w_v[fw] <= 1'b0;
+            else if (rd_valid && rd_thread == fw) begin
+                w_v[fw]  <= f_waitt && blk;
+                w_pc[fw] <= rd_pc;
+            end
+        end
+    end
+    always @(*) if (!rst) begin
+        if (f_waitt) assert(blk == f_wd[15]);
+        if (rd_valid && w_v[rd_thread]) assert(rd_pc == w_pc[rd_thread] && !rd_bp);
+        if (ex_valid && w_v[ex_thread]) assert(1'b0);
+        for (fw = 0; fw < 4; fw = fw + 1) if (w_v[fw]) assert(pc[fw] == w_pc[fw]);
+    end
+
+`endif
+
+    // ---------------- F7: pin ownership and open drain ----------------
+    // Each pin shows exactly its owner port's bit (PINOWN), each port only takes commands from
+    // its own thread's EX stage or CSR writes addressed to it (by construction of g_port), and
+    // pe_port proves its outputs hold unless it is commanded or active. Open drain: a pin with
+    // ODEN never drives 1.
+    integer fj;
+    always @(*) if (!rst) for (fj = 0; fj < 14; fj = fj + 1) begin
+        if (fj < 8 && oden[fj]) begin
+            assert(pins_out[fj] == 1'b0);
+            assert(pins_oe[fj] == (p_ooe[pinown[2*fj +: 2]][fj] && !p_oval[pinown[2*fj +: 2]][fj]));
+        end else begin
+            assert(pins_out[fj] == p_oval[pinown[2*fj +: 2]][fj]);
+            assert(pins_oe[fj]  == p_ooe[pinown[2*fj +: 2]][fj]);
+        end
+    end
+
+`ifndef FV_NO_F14
+`ifdef FV_CORE
+    // ---------------- F14: instruction buffer coherence ----------------
+    // f14_m shadows IMEM word f14_a (any word; its first value is free). The harness IMEM read
+    // returns it. Every instruction fetched from that word reaches RD with the word's value
+    // as of the fetch cycle: no buffered copy survives an IMEM write.
+    (* anyconst *) reg [8:0] f14_a;
+    integer     f14i;
+    reg  [31:0] f14_m;
+    reg         f14_rq = 1'b0, f14_s1 = 1'b0, f14_s2 = 1'b0;
+    reg  [31:0] f14_w1, f14_w2;
+    reg  [9:0]  f14_p1, f14_p2;
+    always @(posedge clk) begin
+        if (imem_men && imem_wen && imem_addr == f14_a) f14_m <= (f14_m & ~imem_bm) | (imem_din & imem_bm);
+        f14_rq <= imem_men && !imem_wen && imem_addr == f14_a;
+        f14_s1 <= !rst && n_valid && !rom_n && fa[9:1] == f14_a;
+        f14_w1 <= f14_m; f14_p1 <= fa;
+        f14_s2 <= f14_s1 && if_valid && !if_bp;
+        f14_w2 <= f14_w1; f14_p2 <= f14_p1;
+    end
+    always @(*) begin
+        if (f14_rq) assume(imem_dout == f14_m);
+        // invariant: a valid buffer tagged with the word holds its current value
+        for (f14i = 0; f14i < 4; f14i = f14i + 1)
+            if (!rst && fvalid[f14i] && ftag[f14i] == f14_a) assert(fbuf[f14i] == f14_m);
+        if (!rst && f14_s2) begin
+            assert(rd_valid && rd_pc == f14_p2);
+            assert(rd_insn == (f14_p2[0] ? f14_w2[31:16] : f14_w2[15:0]));
+        end
+    end
+`endif
+`endif
 `endif
 endmodule

@@ -342,7 +342,7 @@ class Port:
         elif kind == "pctl":
             act, imm = cmd["act"], cmd["imm"]
             if act in (K.PCTL_START_TX, K.PCTL_START_RX, K.PCTL_START_TXRX):
-                if imm >> 5 & 1 and (self.pstart & 3) in (1, 2):
+                if imm >> 5 & 1 and cmd.get("timed", True) and (self.pstart & 3) in (1, 2):
                     self.accept_timed(now, dict(kind="start", act=act, val=clamp_n(imm),
                                                 ev=(self.pstart & 3) == 2))
                 else:

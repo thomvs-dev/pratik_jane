@@ -790,6 +790,32 @@ async def test_step_then_table_write(dut):
 
 
 @cocotb.test()
+async def test_pstart_race(dut):
+    """F20 finding (formal/core.sby): a START is classed timed or immediate in RD, where the
+    pending-slot block is decided. A host PSTART write that lands between RD and EX must not
+    turn an immediate START into a timed one, which would overwrite (drop) a pending SETP.
+    T0 queues SETP.T 1 at T = now + 200, then an immediate START (PSTART = 0); the host writes
+    PSTART = 1 at every delay around it. The pending SETP must always fire."""
+    b = Bench(dut)
+    await b.start()
+    src = ("gett r3\nldi r4, 200\nadd r3, r3, r4\nsetpt r3\nsetp.t 1\nstart_tx.t 8\nx: jmp x\n")
+    for a, w in sorted(assemble(src).items()):
+        await b.op(D_IMEM_WR, addr=a, wdata=w)
+    for delay in range(24):
+        await b.halt(0xF)
+        await b.op(D_CSR_WR, thread=0, addr=0x27, wdata=0)              # PSTART = 0
+        await b.op(D_CSR_WR, thread=0, addr=0x2C, wdata=0)              # GOUT = 0
+        await b.op(D_CSR_WR, thread=0, addr=0x2B, wdata=0x7F00)         # clear flags
+        await b.op(D_REG_WR, thread=0, addr=8, wdata=0)
+        await b.run(1)
+        await b.wait(delay)
+        await b.op(D_CSR_WR, thread=0, addr=0x27, wdata=1)              # PSTART = at T
+        await b.wait(300)
+        gout = (await b.op(D_CSR_RD, thread=0, addr=0x2C))[0]
+        assert gout & 1, f"delay {delay}: the pending SETP.T was dropped (GOUT {gout:#x})"
+
+
+@cocotb.test()
 async def test_bootrom_lockstep(dut):
     """R5 boot ROM in lockstep: ROMSEL = 1 from reset, IMEM all zero. T0 sends "PE\\n" on O0,
     which is looped back to I8, T1 receives the frames and T0 echoes them. The retire trace
