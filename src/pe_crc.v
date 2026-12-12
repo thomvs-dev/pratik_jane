@@ -173,4 +173,30 @@ module pe_crc #(
         if (ra == 3'd2) rd = poly_hi;
         if (ra == 3'd4) rd = val_hi;
     end
+`ifdef FORMAL
+    // F8 (formal/crc.sby): every update of 1..4 bits equals that many steps of the 1-bit
+    // reference LFSR of docs/crc.md, for every width, polynomial, value and engine. Together
+    // with the in-order bit feed (fd/left, checked by test_crc's catalog) this is the 4-bit
+    // datapath against the 1-bit reference.
+    function automatic [W-1:0] ref_step(input [W-1:0] v, input b);
+        reg fb;
+        begin
+            if (refl) begin
+                fb = b ^ v[0];
+                ref_step = (v >> 1) ^ (fb ? pm : {W{1'b0}});
+            end else begin
+                fb = b ^ v[w - 6'd1];
+                ref_step = ((v << 1) ^ (fb ? pm : {W{1'b0}})) & mask;
+            end
+        end
+    endfunction
+    reg [W-1:0] ref_nv;
+    integer k;
+    always @(*) begin
+        ref_nv = cm;
+        for (k = 0; k < 4; k = k + 1)
+            if (k < s_m) ref_nv = ref_step(ref_nv, s_d[k]);
+    end
+    always @(*) if (!rst && s_go) assert(nv == ref_nv);
+`endif
 endmodule

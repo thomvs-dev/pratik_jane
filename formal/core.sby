@@ -1,0 +1,39 @@
+# pe_core properties (src/pe_core.v and src/pe_port.v under FORMAL): F21 TIME, core-level
+# F2c spacing, SC-11 commit rule, F5 FIFOs with the real core. ABC engines (see port.sby).
+[tasks]
+bmc
+prove
+
+[options]
+aigsmt none
+bmc: mode bmc
+bmc: depth 24
+prove: mode prove
+
+[engines]
+bmc: abc bmc3
+prove: abc pdr
+
+[script]
+prove: read -define FV_NO_DIV
+read -formal -I. pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v pe_match.v
+read -formal -sv fv_core.sv
+prep -top fv_core
+# $shiftx and memories map to logic with x for out-of-range reads; make those free
+flatten
+memory_map
+techmap
+opt -fast
+setundef -anyseq
+
+[files]
+../src/pe_core.v
+../src/pe_sched.v
+../src/pe_port.v
+../src/pe_crc.v
+../src/pe_lcu.v
+../src/pe_la.v
+../src/pe_match.v
+../src/pe_isa.vh
+../src/pe_bootrom.vh
+fv_core.sv

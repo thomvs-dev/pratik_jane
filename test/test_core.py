@@ -753,6 +753,43 @@ async def test_sched_csrs_and_errors(dut):
 
 
 @cocotb.test()
+async def test_step_then_table_write(dut):
+    """SC-11 extended (Thomas, 2026-12-11): a scheduler write while a STEP is still pending
+    is refused like a write while a thread runs, so a table commit can never restart the
+    entry index under a stepping thread (formal/sched.sby cex_step showed that thread could
+    then issue in two consecutive cycles). Old table: LEN 8, T0 owns only entry 7, so a STEP
+    can stay pending for up to 8 cycles. The write moves T0 to entry 1. The STEP lands at every phase of the table; whenever the write comes
+    while the STEP is pending it must fail and leave the table unchanged, and no thread may
+    ever issue in two consecutive cycles."""
+    b = Bench(dut)
+    await b.start()
+    await b.op(D_IMEM_WR, addr=0, wdata=assemble("x: jmp x")[0])
+    old = [0x28, 0, 0, 0, 0, 0, 0, 0x20]               # T1 in entry 0, T0 in entry 7
+    refused = accepted = 0
+    for delay in range(10):
+        await b.load_table(8, 0, old)
+        await b.op(D_REG_WR, thread=0, addr=8, wdata=0)
+        await b.wait(delay)
+        await b.op(D_STEP, wdata=1)
+        _, err, _ = await b.op(D_CSR_WR, addr=K.CSR_SCHED_TAB0, wdata=0x20 << 8 | 0x28)
+        tab0 = (await b.op(D_CSR_RD, addr=K.CSR_SCHED_TAB0))[0]
+        if err:
+            refused += 1
+            assert tab0 == old[1] << 8 | old[0], f"delay {delay}: refused write changed the table ({tab0:#x})"
+            stat = (await b.op(D_CSR_RD, addr=K.CSR_SCHED_STAT))[0]
+            assert stat & 3 == K.SERR_RUNNING, f"delay {delay}: SCHED_ERR {stat & 3} want RUNNING"
+        else:
+            accepted += 1
+            assert tab0 == 0x20 << 8 | 0x28, f"delay {delay}: accepted write did not land ({tab0:#x})"
+        await b.wait(20)
+    for (c0, t0, *_), (c1, t1, *_) in zip(b.trace, b.trace[1:]):
+        assert not (c1 == c0 + 1 and t1 == t0), f"T{t0} issued in cycles {c0} and {c1}"
+    dut._log.info("table write after STEP: %d refused (STEP pending), %d accepted", refused, accepted)
+    assert refused, "no write landed while the STEP was pending: the test lost its purpose"
+    assert accepted, "every write was refused: a write after the STEP was served must be accepted"
+
+
+@cocotb.test()
 async def test_bootrom_lockstep(dut):
     """R5 boot ROM in lockstep: ROMSEL = 1 from reset, IMEM all zero. T0 sends "PE\\n" on O0,
     which is looped back to I8, T1 receives the frames and T0 echoes them. The retire trace
