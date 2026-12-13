@@ -4,6 +4,7 @@
   python board/selftest.py --link pico:/dev/ttyACM0                 # Pico bridge does it all
   python board/selftest.py --link pico:COM5 --clk 40e6               # SW0 = 1 (40 MHz)
   python board/selftest.py --link ftdi: --uart /dev/ttyUSB0          # FT232H + USB-UART
+  python board/selftest.py --link jtag:                             # only the JTAG cable
   python board/selftest.py --link pico:/dev/ttyACM0 --only uart spi  # name filter
   python board/selftest.py ... --json report.json                    # keep the numbers
 
@@ -49,7 +50,7 @@ def run(h, partner, cfg, only=None, log=print):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--link", required=True, help="pico:<port> or ftdi:<url>")
+    ap.add_argument("--link", required=True, help="pico:<port>, ftdi:<url> or jtag:[path to xsdb]")
     ap.add_argument("--uart", help="USB-UART port for the UART tests when the link is not a Pico")
     ap.add_argument("--clk", type=float, default=48e6, help="design clock (SW0: 0 = 48e6, 1 = 40e6)")
     ap.add_argument("--baud", type=int, default=115200)

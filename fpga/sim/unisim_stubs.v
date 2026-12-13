@@ -30,3 +30,14 @@ module IOBUF (input I, input T, output O, inout IO);
     assign IO = T ? 1'bz : I;
     assign O = IO;
 endmodule
+
+// The testbench plays the TAP: it drives these outputs by hierarchical reference. Like the real
+// cell, TDO is taken on the falling edge of TCK.
+module BSCANE2 #(parameter integer JTAG_CHAIN = 1) (
+    output reg TCK, output reg TDI, output reg SEL, output reg SHIFT, input TDO,
+    output CAPTURE, output DRCK, output RESET, output RUNTEST, output TMS, output UPDATE
+);
+    reg tdo_q = 0;
+    initial begin TCK = 0; TDI = 0; SEL = 0; SHIFT = 0; end
+    always @(negedge TCK) tdo_q <= TDO;
+endmodule

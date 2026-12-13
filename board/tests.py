@@ -124,8 +124,8 @@ def t_link(h, p, cfg):
     im = h.rd_imem(0x100, len(words)) == words
     h.wr_dmem(0x000, words[:200])
     dm = h.rd_dmem(0x000, 200) == words[:200]
-    det = (f"ID {' '.join(f'{b:02x}' for b in ident)}, stamp seed {stamp[0]:04x}{stamp[1]:04x} "
-           f"commit {stamp[2]:04x}{stamp[3]:04x}, IMEM {'ok' if im else 'BAD'}, DMEM {'ok' if dm else 'BAD'}")
+    det = (f"ID {' '.join(f'{b:02x}' for b in ident)}, stamp seed {stamp[1]:04x}{stamp[0]:04x} "
+           f"commit {stamp[3]:04x}{stamp[2]:04x}, IMEM {'ok' if im else 'BAD'}, DMEM {'ok' if dm else 'BAD'}")
     return Result("link", ok and im and dm, det, {"isa_version": ident[3]})
 
 

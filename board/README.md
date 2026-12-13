@@ -2,7 +2,8 @@
 
 `board/selftest.py` checks every protocol on the ZedBoard image from a laptop and prints a
 pass/fail line per test, with measured numbers (baud, SCK, SCL, edge error, latency, jitter).
-The same tests run against the RTL first (`make -C board/sim`), so a failure on the board is
+The same tests run against the RTL first (`make -C board/sim`, and `make -C board/jtag_sim` for
+the JTAG link through the whole ZedBoard wrapper), so a failure on the board is
 a board, wiring or FPGA-flow problem, not a test bug.
 
 ## How a test decides pass or fail
@@ -48,6 +49,13 @@ assumes connector pin 1 = pair _P and pin 2 = pair _N.
 
 Alternatives:
 
+- **Only the JTAG cable:** `--link jtag:`. The image has a bridge from the FPGA's USER4 JTAG
+  register to the host SPI (`fpga/common/jtag_host.v`), driven by `xsdb`, which comes with Vivado.
+  Use the on-board USB-JTAG (J17) or a Xilinx/Digilent cable on the 14-pin JTAG header, not both.
+  Nothing else is needed for `link` and `isolation`; the SPI tests need the JC7 to JA2 jumper.
+  There is no UART or I2C partner, so `bootrom`, `uart`, `i2c` and `tick-to-trade` are skipped.
+  The bridge takes over from the Pmod host pins at its first frame; BTNC gives them back. Close
+  the target in Vivado's Hardware Manager first. If xsdb is not found, use `--link jtag:<path>`.
 - **FT232H/FT2232H + any USB-UART:** `--link ftdi: --uart /dev/ttyUSB0`. AD0 SCK, AD1 MOSI,
   AD2 MISO, AD3 CS, AD4 reset, AD5 ATTN. No I2C partner, so the I2C test is skipped.
 - **No extra hardware (not built):** a Zynq PS bridge. A block design with the PS7, EMIO GPIO
@@ -60,6 +68,7 @@ Alternatives:
 ```
 pip install pyserial            # plus pyftdi for the FTDI link
 python board/selftest.py --link pico:/dev/ttyACM0            # Linux
+python board/selftest.py --link jtag: --only link spi isolation   # JTAG cable only
 python board/selftest.py --link pico:COM5 --json run.json    # Windows, keep the numbers
 python board/selftest.py --link pico:COM5 --clk 40e6         # SW0 = 1
 python board/selftest.py --link pico:COM5 --only spi i2c     # some tests only

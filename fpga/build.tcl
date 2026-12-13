@@ -22,7 +22,7 @@ foreach s {tt_um_thomvs_pe.v rst_sync.v host_spi.v pe_core.v pe_sched.v pe_port.
            pe_lcu.v pe_la.v pe_match.v sram_wrap.v} {
     read_verilog $root/src/$s
 }
-read_verilog $here/common/clkgen_zed.v $here/zed/top_zed.v
+read_verilog $here/common/clkgen_zed.v $here/common/jtag_host.v $here/zed/top_zed.v
 read_xdc $here/zed/zed.xdc
 
 synth_design -top top_zed -part $part -include_dirs $root/src -directive PerformanceOptimized

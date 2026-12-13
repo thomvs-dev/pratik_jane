@@ -20,8 +20,8 @@ Outputs go to `fpga/build/`:
 - `utilization.rpt` and `timing.rpt`
 
 The build fails if setup slack is below 2 ns (10% margin at 48 MHz) or hold slack is negative.
-It has not been run in Vivado yet, because this environment has no Vivado: the first run on
-your machine is the real check. Yosys `synth_xilinx` gives about 11.6k LUT, 3.5k FF,
+Vivado 2025.2 meets it: 2.245 ns setup and 0.085 ns hold slack, 9351 LUTs. Yosys
+`synth_xilinx` (before the JTAG bridge) gives about 11.6k LUT, 3.5k FF,
 2 RAMB18, 1 MMCM and 3 BUFG, which is about 22% of the LUTs.
 
 `make -C fpga/sim` simulates the wrapper with iverilog; CI runs it too. Stand-ins replace the
@@ -80,6 +80,9 @@ LD1 blinking about 1.4 Hz (about 1.2 Hz with SW0 on, and LD3 follows SW0), LD0 o
 BTNC resets the design but does not stop LD1. With SW1 on and no clock on JD1, LD1 stops.
 
 ## First bring-up (B2 and B3 in the plan)
+
+With only a JTAG cable, run `python board/selftest.py --link jtag: --only link`
+(`board/README.md`). With an external SPI master:
 
 The host is a 3.3 V SPI master (mode 0, MSB first, SCK at most clock/8, so 6 MHz at 48 MHz),
 on JA (SW2 off: JA8 SCK, JA9 CS_n, JA10 MOSI, JB10 MISO) or on JD (SW2 on: JD3 SCK, JD4 CS_n,

@@ -3,17 +3,24 @@
 
 The chip's host port is the SPI slave on ui[5:7]/uo[7] (src/host_spi.v): mode 0, MSB first,
 SCK <= clk/8. This module builds the command frames and talks to the board through a
-Transport. Three transports exist:
+Transport. Four transports exist:
 
   PicoTransport   laptop -> USB serial -> Pico / Pico 2 running board/pico_bridge.py -> SPI
                   (the bridge also plays the other side of UART and I2C, see partners.py)
   FtdiTransport   laptop -> FT232H / FT2232H (pyftdi, MPSSE SPI) -> SPI
+  JtagTransport   laptop -> xsdb -> the FPGA's JTAG cable -> fpga/common/jtag_host.v -> SPI
+                  (no extra hardware; ZedBoard image only)
   SimTransport    the same calls against the RTL in cocotb (board/sim), so this file and the
                   tests are checked in simulation before they touch the board
 
-Everything above the Transport (Host, tests) is the same for all three.
+Everything above the Transport (Host, tests) is the same for all of them.
 """
+import os
+import queue
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -117,6 +124,125 @@ class FtdiTransport(Transport):
 
     def close(self):
         self.ctrl.terminate()
+
+
+class JtagTransport(Transport):
+    """One USER4 DR scan per SPI frame (bit layout: fpga/common/jtag_host.v).
+
+    cmd is the program that does the scans: xsdb with board/jtag_bridge.tcl, or the simulation
+    in board/jtag_sim, which speaks the same line protocol."""
+
+    SYNC_IN = f"{0xA55A:016b}"
+    SYNC_OUT = f"{0xC33C:016b}"
+    PAD = "0" * 16
+    MAX_TCK = 2_000_000
+
+    def __init__(self, cmd, start_timeout=600, timeout=30):
+        self.timeout = timeout
+        self.is_sim = False
+        self.lines = queue.Queue()
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
+        threading.Thread(target=self._reader, daemon=True).start()
+        try:
+            self.is_sim = self._reply(start_timeout, "start") == "sim"
+            self.info = self.cmd(f"open {self.MAX_TCK}", 120)
+            self.reset()
+        except Exception:
+            self.close()
+            raise
+
+    def _reader(self):
+        for line in self.proc.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def _reply(self, timeout, what):
+        end = time.time() + timeout
+        seen = []
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                raise HostError(f"JTAG helper: no answer to {what!r}. {' | '.join(seen[-5:])}") from None
+            if line is None:
+                raise HostError(f"JTAG helper stopped. {' | '.join(seen[-5:])}")
+            # xsdb may print its prompt or progress text in front of a reply
+            if "@@ok" in line:
+                return line.split("@@ok", 1)[1].strip()
+            if "@@err" in line:
+                raise HostError("JTAG: " + line.split("@@err", 1)[1].strip())
+            if line.strip():
+                seen.append(line.strip())
+
+    def cmd(self, line, timeout=None):
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except OSError as e:
+            raise HostError(f"JTAG helper stopped: {e}") from None
+        return self._reply(timeout or self.timeout, line.split()[0])
+
+    def frame(self, data, rst=0):
+        """One scan. Returns (attn, MISO bytes)."""
+        mosi = "".join(f"{b:08b}" for b in data)
+        if len(mosi) > 0x1FFF:
+            raise HostError(f"frame too long: {len(data)} bytes")
+        tx = self.PAD + self.SYNC_IN + f"{rst:d}00{len(mosi):013b}" + mosi + self.PAD
+        rx = self.cmd("scan " + tx)
+        at = rx.find(self.SYNC_OUT)
+        body = rx[at + 16:at + 17 + len(mosi)]
+        if at < 0 or len(body) != len(mosi) + 1:
+            raise HostError("no answer from the FPGA's JTAG bridge: is the current top_zed.bit loaded, "
+                            "SW1 off and BTNC released?")
+        return body[0] == "1", bytes(int(body[1 + i:9 + i], 2) for i in range(0, len(mosi), 8))
+
+    def xfer(self, data):
+        return self.frame(data)[1]
+
+    def reset(self):
+        self.frame(b"", rst=1)
+        self.sleep(0.00001 if self.is_sim else 0.005)
+        self.frame(b"", rst=0)
+        self.sleep(0.00001 if self.is_sim else 0.005)
+
+    def attn(self):
+        return self.frame(b"")[0]
+
+    def sleep(self, seconds):
+        if self.is_sim:
+            self.cmd(f"idle {int(seconds * 1e9) + 1}", 600)
+        else:
+            time.sleep(seconds)
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.write("quit\n")
+                self.proc.stdin.flush()
+                self.proc.wait(10)
+            except (OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
+
+
+def find_xsdb(arg=""):
+    """The argument of --link jtag:, $XSDB, PATH, then the usual Vivado folders."""
+    exe = "xsdb.bat" if os.name == "nt" else "xsdb"
+    for c in (arg, os.environ.get("XSDB", "")):
+        if c:
+            if Path(c).is_file():
+                return c
+            raise HostError(f"xsdb not found at {c}")
+    if shutil.which(exe):
+        return shutil.which(exe)
+    roots = [f"{d}:/{v}" for d in "CDEF" for v in ("Xilinx", "Vivado", "AMDDesignTools")] if os.name == "nt" \
+        else ["/opt/Xilinx", "/tools/Xilinx"]
+    for r in roots:
+        for pat in (f"*/Vivado/bin/{exe}", f"Vivado/*/bin/{exe}"):
+            hits = sorted(Path(r).glob(pat)) if Path(r).is_dir() else []
+            if hits:
+                return str(hits[-1])
+    raise HostError("xsdb not found: use --link jtag:<path to xsdb>")
 
 
 # --------------------------------------------------------------------------- host
@@ -284,10 +410,14 @@ class Host:
 
 
 def open_link(spec, clk_hz):
-    """'pico:/dev/ttyACM0', 'pico:COM5', 'ftdi:ftdi://ftdi:232h/1'"""
+    """'pico:/dev/ttyACM0', 'pico:COM5', 'ftdi:ftdi://ftdi:232h/1', 'jtag:'"""
     kind, _, arg = spec.partition(":")
     if kind == "pico":
         return PicoTransport(arg)
     if kind == "ftdi":
         return FtdiTransport(arg or "ftdi://ftdi:232h/1")
+    if kind == "jtag":
+        return JtagTransport([find_xsdb(arg), str(Path(__file__).resolve().parent / "jtag_bridge.tcl")])
+    if kind == "jtagsim":
+        return JtagTransport(["vvp", "-n", arg])
     raise HostError(f"unknown link {spec!r}")
