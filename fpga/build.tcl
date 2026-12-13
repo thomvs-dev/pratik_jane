@@ -25,16 +25,21 @@ foreach s {tt_um_thomvs_pe.v rst_sync.v host_spi.v pe_core.v pe_sched.v pe_port.
 read_verilog $here/common/clkgen_zed.v $here/zed/top_zed.v
 read_xdc $here/zed/zed.xdc
 
-synth_design -top top_zed -part $part -include_dirs $root/src
+synth_design -top top_zed -part $part -include_dirs $root/src -directive PerformanceOptimized
 # BTNC and SW0-2 sit on banks 34/35, powered by VADJ (jumper J18). zed.xdc assumes 1.8 V.
 if {[info exists ::env(VADJ)] && $::env(VADJ) eq "2.5"} {
     set_property IOSTANDARD LVCMOS25 [get_ports {BTNC SW[*]}]
     puts "VADJ 2.5 V: BTNC and SW use LVCMOS25"
 }
 opt_design
+# Place and route against 2 ns of extra setup uncertainty so the tools keep working past
+# zero slack. It is removed again before the reports, so they show the real slack.
+set tight [get_clocks {c48 jd_clk}]
+set_clock_uncertainty -setup 2.0 $tight
 place_design
 phys_opt_design
 route_design
+set_clock_uncertainty -setup 0 $tight
 report_utilization -file $out/utilization.rpt
 report_timing_summary -max_paths 20 -file $out/timing.rpt
 write_bitstream -force $out/top_zed.bit
