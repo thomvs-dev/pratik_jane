@@ -1,21 +1,33 @@
 # pe_core properties (src/pe_core.v and src/pe_port.v under FORMAL): F21 TIME, core-level
-# F2c spacing, SC-11 commit rule, F5 FIFOs with the real core. ABC engines (see port.sby).
+# F2c spacing, SC-11 commit rule, F5 FIFOs with the real core, F7 pin mux (prove); F1/F20 timed
+# ops (prove_timed); F4 WAITT (prove_waitt). F14 (fetch buffer) is bmc only: pdr did not get past
+# frame 5 in 35 minutes, also with the buffer invariant. ABC engines (see port.sby).
 [tasks]
 bmc
 prove
+prove_timed
+prove_waitt
 
 [options]
 aigsmt none
 bmc: mode bmc
 bmc: depth 24
 prove: mode prove
+prove_timed: mode prove
+prove_waitt: mode prove
 
 [engines]
 bmc: abc bmc3
 prove: abc pdr
+prove_timed: abc pdr
+prove_waitt: abc pdr
 
 [script]
-prove: read -define FV_NO_DIV
+# One pdr run per group of properties: together they did not converge in 30 minutes.
+prove: read -define FV_NO_DIV FV_NO_F1 FV_NO_F4 FV_NO_F14
+prove_timed: read -define FV_NO_DIV FV_NO_F5 FV_NO_F4 FV_NO_F14
+prove_waitt: read -define FV_NO_DIV FV_NO_F5 FV_NO_F1 FV_NO_F14
+read -define FV_CORE
 read -formal -I. pe_core.v pe_sched.v pe_port.v pe_crc.v pe_lcu.v pe_la.v pe_match.v
 read -formal -sv fv_core.sv
 prep -top fv_core

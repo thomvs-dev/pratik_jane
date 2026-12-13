@@ -198,5 +198,33 @@ module pe_crc #(
             if (k < s_m) ref_nv = ref_step(ref_nv, s_d[k]);
     end
     always @(*) if (!rst && s_go) assert(nv == ref_nv);
+
+    // F8 end to end: the bits a CRC instruction feeds reach the update above in order, all of
+    // them, each once: g_d/g_n is a ghost queue of the instruction's bits; every update takes
+    // min(4, left) bits from its head. With the per-update check this makes VAL after an
+    // n-bit instruction equal to n steps of the 1-bit reference. A CSR write or CRCCLR in
+    // between ends it (the core blocks the owner while busy; a host write drops the rest of
+    // the feed, docs/crc.md). The queue lives at most 4 cycles, so a bmc run of depth 6 from
+    // an unconstrained start state (fv_crc has no reset) covers every reachable state.
+    reg        g_pend = 1'b0;
+    reg [15:0] g_d;
+    reg [4:0]  g_n;
+    wire [2:0] g_m = (g_n > 5'd4) ? 3'd4 : g_n[2:0];
+    always @(posedge clk) begin
+        if (wr_any) g_pend <= 1'b0;
+        else if (do_feed) begin
+            g_pend <= feed_n > 5'd4; g_d <= feed_d >> 4; g_n <= feed_n - 5'd4;
+        end else if (do_left && g_pend) begin
+            g_pend <= g_n > 5'd4; g_d <= g_d >> 4; g_n <= g_n - 5'd4;
+        end
+    end
+    always @(*) if (!rst) begin
+        if (do_feed) assert(s_m == ((feed_n > 5'd4) ? 3'd4 : feed_n[2:0]));
+        if (g_pend) begin
+            assert({1'b0, left} == g_n && fd[11:0] == g_d[11:0]);
+            if (!wr_any && !feed_v) assert(do_left && s_go && s_m == g_m &&
+                                         ((s_d ^ g_d[3:0]) & ((4'd1 << g_m) - 4'd1)) == 4'd0);
+        end
+    end
 `endif
 endmodule

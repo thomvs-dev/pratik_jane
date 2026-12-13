@@ -1,6 +1,8 @@
 // Formal harness for pe_port: F5 (FIFOs) against the reference queues inside pe_port.v
 // (`ifdef FORMAL). Every input is free in every cycle except for the core's contract:
 //  - at most one EX command per cycle (PUSH, PULL, PINS, PCTL, SETPT come from one EX stage);
+//  - the LCU's stall/RX-select/EOP/SERR strobes only reach the selected port;
+//  - TIME advances by one per cycle;
 //  - PUSH only when the TX FIFO is not full and PULL only when the RX FIFO is not empty (the
 //    core blocks them in RD, and no other source fills TX or drains RX between RD and EX).
 // Generated port list; regenerate if pe_port's ports change.
@@ -19,6 +21,7 @@ module fv_port (
   input wire pctl_v,
   input wire [3:0] pctl_act,
   input wire [7:0] pctl_imm,
+  input wire pctl_t,
   input wire setpt_v,
   input wire [15:0] setpt_d,
   input wire csr_we,
@@ -98,6 +101,7 @@ module fv_port (
         .pctl_v(pctl_v),
         .pctl_act(pctl_act),
         .pctl_imm(pctl_imm),
+        .pctl_t(pctl_t),
         .setpt_v(setpt_v),
         .setpt_d(setpt_d),
         .csr_we(csr_we),
@@ -164,5 +168,11 @@ module fv_port (
         assume(push_v + pull_v + pins_v + pctl_v + setpt_v <= 1);
         if (push_v) assume(!tx_full);
         if (pull_v) assume(!rx_empty);
+        // the core gates the LCU's per-port strobes with the port select
+        if (!lcu_sel) assume(!lcu_stall && !lcu_rxsel && !lcu_eop && !lcu_serr);
     end
+    // TIME advances by one per cycle (F21 proves it for the core's counter)
+    reg [15:0] t_q; reg t_v = 1'b0;
+    always @(posedge clk) begin t_q <= time16; t_v <= 1'b1; end
+    always @(*) if (t_v) assume(time16 == t_q + 16'd1);
 endmodule

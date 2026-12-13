@@ -24,6 +24,7 @@ module pe_port (
     input  wire        pctl_v,
     input  wire [3:0]  pctl_act,
     input  wire [7:0]  pctl_imm,
+    input  wire        pctl_t,      // RD saw this START as timed (PSTART read once, in RD)
     input  wire        setpt_v,
     input  wire [15:0] setpt_d,
     input  wire        csr_we,
@@ -258,7 +259,7 @@ module pe_port (
     wire [4:0] imm_n = (pctl_imm[4:0] == 5'd0 || pctl_imm[4:0] > 5'd16) ? 5'd16 : pctl_imm[4:0];
     wire is_start = pctl_v && (pctl_act == PCTL_START_TX || pctl_act == PCTL_START_RX ||
                                pctl_act == PCTL_START_TXRX);
-    wire timed_start = is_start && pctl_imm[5] && start_at_t;
+    wire timed_start = is_start && pctl_imm[5] && start_at_t && pctl_t;   // F20: never timed unless RD said so
     wire ev_start    = timed_start && pstart[1:0] == 2'd2;
     wire timed_pins  = pins_v && pins_t;
     wire timed_acc   = timed_start || timed_pins;
@@ -608,6 +609,7 @@ module pe_port (
     reg [15:0] r_tx0, r_tx1, r_rx0, r_rx1;
     reg [1:0]  r_txn = 2'd0, r_rxn = 2'd0;
     wire [15:0] rx_in_d = edgets ? time16 : rx_word;
+`ifndef FV_NO_F5
     always @(*) if (!rst) begin
         assert(txn <= 2'd2 && rxn <= 2'd2);
         assert(txn == r_txn && rxn == r_rxn);                 // count = pushes - pops
@@ -617,6 +619,7 @@ module pe_port (
         if (rxn == 2'd2) assert(rxf[~rx_hd] == r_rx1);
         assert(tx_full == (txn == 2'd2) && rx_empty == (rxn == 2'd0));
     end
+`endif
     // F13 (with the X2 oracle test): the divider phase never falls a period behind, so tick k
     // of a transfer is in cycle s + ceil(k*P/16) - 1 (docs/ports.md), and the period cannot
     // change while the divider counts (PDIV/PFRAC writes are ignored while BUSY).
@@ -627,6 +630,85 @@ module pe_port (
     always @(*) if (!rst && counting) begin
         assert(acc < per);
         if (f_cnt_q) assert(per == f_per_q);
+    end
+`endif
+
+`ifndef FV_NO_F1
+    // ---------------- F1: timed-op exactness and LATE; F20: pending slot ----------------
+    // g_*: ghost copy of the last timed op accepted for "at T" (event-started STARTs are not
+    // timed). Accepted in cycle a with 0 < T - a < 2^15 it fires in the cycle where TIME == T,
+    // which (TIME advancing by one per cycle: the harness assumes it, F21 proves it for the
+    // core) is cycle a + (T - a); a late one fires in a + 1. Lateness is recomputed here from
+    // the spec, not taken from the RTL.
+    reg        g_v = 1'b0;
+    reg [15:0] g_T, g_val;
+    reg        g_late;
+    reg [1:0]  g_kind;
+    reg        q_v = 1'b0, q_fire, q_imm, q_late, q_lset, q_lclr, q_hold;
+    reg [1:0]  q_kind;
+    reg [15:0] q_val, q_gout, q_goe, q_pval, q_poe;
+    reg        q_quiet;
+    reg [2:0]  g_acc = 3'd0, g_done = 3'd0;      // F20: accepted vs fired-or-stopped (mod 8)
+    wire [15:0] f_d    = pt - time16;                 // spec: on time iff 0 < T - a < 2^15
+    wire       f_slate = !(f_d != 16'd0 && f_d < 16'h8000);
+    wire       f_acc   = timed_acc && !ev_start;
+    wire       f_lset  = timed_acc && f_slate && !ev_start;
+    wire       f_lclr  = (pctl_v && pctl_act == PCTL_CLRFLAGS && pctl_imm[0]) ||
+                         (csr_we && csr_wa == 4'hB && csr_wd[8]);
+    wire       f_imm   = (pins_v && !pins_t) || (csr_we && (csr_wa == 4'hC || csr_wa == 4'hD));
+    always @(posedge clk) begin
+        q_v    <= !rst;
+        q_fire <= fire; q_kind <= pkind; q_val <= pval; q_imm <= f_imm;
+        q_late <= f_late; q_lset <= f_lset; q_lclr <= f_lclr;
+        q_gout <= gout; q_goe <= goe; q_hold <= !fire && !f_imm;
+        q_pval <= pin_val; q_poe <= pin_oe;
+        q_quiet <= !pins_v && !pctl_v && !csr_we && !fire && !busy && !lcu_sel;
+        if (rst) begin
+            g_v <= 1'b0; g_acc <= 3'd0; g_done <= 3'd0;
+        end else begin
+            if (fire || stop_cmd) g_v <= 1'b0;
+            if (timed_acc) g_v <= f_acc;
+            if (f_acc) begin
+                g_T    <= pt;
+                g_late <= f_slate;
+                g_val  <= timed_start ? {11'd0, imm_n} : pins_d;
+                g_kind <= timed_start ? 2'd3 : (pins_kind == PINS_SETP) ? 2'd0 :
+                          (pins_kind == PINS_OUTP) ? 2'd1 : 2'd2;
+            end
+            g_acc  <= g_acc + {2'd0, timed_acc};
+            g_done <= g_done + {2'd0, (fire || (stop_cmd && pv))};
+        end
+    end
+    always @(*) if (!rst) begin
+        // F1: a timed op fires exactly when its count runs out, never before, never after
+        if (g_v) begin
+            assert(pv && !pev && pkind == g_kind && pval == g_val);
+            if (!stop_cmd) assert(fire == (g_late || time16 == g_T));
+        end
+        if (pv && !pev) assert(g_v);
+        if (q_v) begin
+            // the op's value lands in the cycle after it fires (an immediate write in the
+            // same cycle is later in program order and wins)
+            if (q_fire && !q_imm) case (q_kind)
+                2'd0: assert(gout[7:0] == q_val[7:0] && gout[15:8] == q_gout[15:8] && goe == q_goe);
+                2'd1: assert(gout == q_val && goe == q_goe);
+                2'd2: assert(goe[7:0] == q_val[7:0] && goe[15:8] == q_goe[15:8] && gout == q_gout);
+                default: assert(gout == q_gout && goe == q_goe);
+            endcase
+            // nothing else moves the output registers: pins hold until T
+            if (q_hold) assert(gout == q_gout && goe == q_goe);
+            // LATE is set exactly in the late case, sticky until written 1, set wins
+            assert(f_late == (q_lset || (q_late && !q_lclr)));
+        end
+        // F7: the port's pin outputs hold unless the port is commanded (EX command or CSR write),
+        // a pending op fires, or a transfer or the LCU is active in either cycle
+        if (q_v && q_quiet && !busy && !lcu_sel) assert(pin_val == q_pval && pin_oe == q_poe);
+`ifdef FV_CORE
+        // F20: one slot; every accepted op leaves it exactly once (fired or stopped)
+        assert(g_acc - g_done == {2'd0, pv});
+        // in the core, a timed op is never accepted over a pending one (RD blocks it)
+        assert(!(timed_acc && pv && !fire));
+`endif
     end
 `endif
 `endif
